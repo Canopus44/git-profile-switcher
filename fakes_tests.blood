@@ -1,0 +1,59 @@
+namespace gitprofileswitcher
+
+/// One recorded process call.
+priv struct FakeCall {
+    exe: str
+    args: Vec<str>
+    timeout_ns: u64
+}
+
+/// Scripted answer: the first rule whose `contains` appears in the joined args ("" matches any).
+priv struct FakeRule {
+    contains: str
+    ok: bool
+    stdout: str = ""
+    stderr: str = ""
+}
+
+priv struct FakeRunner {
+    calls: Vec<FakeCall> = []
+    rules: Vec<FakeRule> = []
+    default_ok: bool = true
+    default_stdout: str = ""
+    default_stderr: str = ""
+}
+
+priv fn fake_answer(mut f: FakeRunner, exe: str, args: Vec<str>, timeout_ns: u64) -> ProcResult {
+    f.calls.push(FakeCall { exe: exe.clone(), args: args.clone(), timeout_ns: timeout_ns })
+    let joined = std.text.join(args, " ")
+    for r in f.rules {
+        if r.contains.is_empty() || contains_fold(joined, r.contains) {
+            return ProcResult { ok: r.ok, stdout: r.stdout.clone(), stderr: r.stderr.clone() }
+        }
+    }
+    ProcResult { ok: f.default_ok, stdout: f.default_stdout.clone(), stderr: f.default_stderr.clone() }
+}
+
+priv fn fake_call_args(f: FakeRunner, at: u64) -> str {
+    std.text.join(f.calls[at].args, " ")
+}
+
+test "fake runner helper answers by first matching rule" {
+    let fake = FakeRunner {
+        rules: [FakeRule { contains: "--get user.email", ok: true, stdout: "a@b.c\n" }],
+    }
+    let args: Vec<str> = ["config", "--global", "--get", "user.email"]
+    let r = fake_answer(mut fake, "git", args, 100)
+    assert r.ok
+    assert r.stdout.trim() == "a@b.c"
+    assert fake.calls.len() == 1
+    assert fake_call_args(fake, 0) == "config --global --get user.email"
+    assert fake.calls[0].timeout_ns == 100
+
+    let empty = FakeRunner { default_ok: false, default_stderr: "boom" }
+    let args2: Vec<str> = ["x"]
+    let r2 = fake_answer(mut empty, "git", args2, 1)
+    assert !r2.ok
+    assert proc_message(r2) == "boom"
+    assert empty.calls.len() == 1
+}

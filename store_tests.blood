@@ -1,0 +1,131 @@
+namespace gitprofileswitcher
+
+test "save then load round trips profiles and active id" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-store")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        let p = Profile {
+            id: "p-1",
+            name: "Trabajo",
+            user_name: "octocat",
+            user_email: "octocat@example.com",
+            ssh_key_path: .Some("C:\\keys\\work"),
+            gh_account: .Some("octocat"),
+            signing_key: .Some("  KEY  "),
+            default_branch: .Some(" main "),
+            extra_config: [ConfigPair { key: "core.autocrlf", value: "input" }],
+        }
+        let saved = save_profiles(dir, [p], .Some("p-1"))
+        assert saved.is_ok()
+
+        let loaded = load_profiles(dir)
+        assert loaded.error.is_none()
+        assert loaded.data.active_profile_id == .Some("p-1")
+        assert loaded.data.profiles.len() == 1
+        let got = loaded.data.profiles[0]
+        assert got.name == "Trabajo"
+        assert got.user_name == "octocat"
+        assert got.user_email == "octocat@example.com"
+        assert got.ssh_key_path == .Some("C:\\keys\\work")
+        assert got.gh_account == .Some("octocat")
+        assert got.signing_key == .Some("KEY")
+        assert got.default_branch == .Some("main")
+        assert got.extra_config.len() == 1
+        assert got.extra_config[0].key == "core.autocrlf"
+        assert got.extra_config[0].value == "input"
+
+        let json = std.sys.Fs.read_text(profiles_path(dir))?
+        assert json.contains("\"activeProfileId\"")
+        assert json.contains("\"userEmail\"")
+        assert json.contains("\"signingKey\"")
+        assert json.contains("\"defaultBranch\"")
+        assert json.contains("\"extraConfig\"")
+        let raw = std.sys.Fs.read(profiles_path(dir))?
+        assert raw.len() > 3
+        assert !(raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+
+        let entries = std.sys.Fs.list(dir)?
+        assert entries.len() == 1
+        assert entries[0].name == "profiles.json"
+    }
+}
+
+test "load missing file returns empty store without creating it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-store-missing")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        let loaded = load_profiles(dir)
+        assert loaded.error.is_none()
+        assert loaded.data.profiles.len() == 0
+        assert loaded.data.active_profile_id.is_none()
+        assert !std.sys.Fs.exists(profiles_path(dir))?
+    }
+}
+
+test "load corrupt json reports spanish error and leaves file untouched" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-store-corrupt")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        std.sys.Fs.make_dir_all(dir)?
+        let path = profiles_path(dir)
+        std.sys.write_text(path, "{ esto no es json")?
+
+        let loaded = load_profiles(dir)
+        assert loaded.error.is_some()
+        let err = loaded.error ?? ""
+        assert err.contains("profiles.json")
+        assert loaded.data.profiles.len() == 0
+        assert loaded.data.active_profile_id.is_none()
+        assert std.sys.Fs.read_text(path)? == "{ esto no es json"
+    }
+}
+
+test "load empty json reports spanish error" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-store-empty")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(profiles_path(dir), "   \n")?
+
+        let loaded = load_profiles(dir)
+        assert loaded.error.is_some()
+        let err = loaded.error ?? ""
+        assert err.contains("profiles.json")
+        assert loaded.data.profiles.len() == 0
+    }
+}
+
+test "legacy profiles.json on disk loads with defaults and unknown fields" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-store-legacy")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        std.sys.Fs.make_dir_all(dir)?
+        let legacy = "{\"activeProfileId\":null,\"profiles\":[{\"id\":\"p-1\",\"name\":\"V\",\"userName\":\"u\",\"userEmail\":\"u@e.com\",\"sshKeyPath\":null,\"ghAccount\":\"gh1\",\"extraUnknown\":1}]}"
+        std.sys.write_text(profiles_path(dir), legacy)?
+
+        let loaded = load_profiles(dir)
+        assert loaded.error.is_none()
+        assert loaded.data.active_profile_id.is_none()
+        assert loaded.data.profiles.len() == 1
+        let p = loaded.data.profiles[0]
+        assert p.id == "p-1" && p.name == "V" && p.user_name == "u" && p.user_email == "u@e.com"
+        assert p.ssh_key_path.is_none() && p.gh_account == .Some("gh1")
+        assert p.signing_key.is_none() && p.default_branch.is_none() && p.extra_config.len() == 0
+    }
+}
+
+test "serialize_store emits pretty camelCase json with null active id" {
+    let p = Profile { id: "p-1", name: "A", user_name: "u", user_email: "e@x" }
+    let json = serialize_store([p], .None)
+    assert json.contains("\"activeProfileId\": null")
+    assert json.contains("\"profiles\"")
+    let back = std.json.decode<ProfilesFile>(json)?
+    assert back.active_profile_id.is_none()
+    assert back.profiles.len() == 1
+    assert back.profiles[0].id == "p-1"
+}

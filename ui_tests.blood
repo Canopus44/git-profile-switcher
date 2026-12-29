@@ -1,0 +1,622 @@
+namespace gitprofileswitcher
+
+test "form_errors maps validation messages to their fields" {
+    let empty = form_errors(Profile {})
+    assert empty.name == .Some("El nombre es obligatorio.")
+    assert empty.git_name == .Some("git user.name es obligatorio.")
+    assert empty.email == .Some("git user.email es obligatorio.")
+    assert empty.general.is_none()
+    assert has_form_errors(empty)
+
+    let bad_email = form_errors(Profile { name: "A", user_name: "u", user_email: "nope" })
+    assert bad_email.email == .Some("git user.email debe contener '@'.")
+    assert bad_email.name.is_none() && bad_email.git_name.is_none()
+
+    let advanced = form_errors(Profile {
+        name: "A",
+        user_name: "u",
+        user_email: "e@x",
+        signing_key: .Some("  "),
+        default_branch: .Some(""),
+        extra_config: [ConfigPair { key: "bad key", value: "v" }],
+    })
+    assert advanced.signing.is_some()
+    assert advanced.branch.is_some()
+    assert advanced.extra == .Some("Config extra: usa 'clave = valor' por linea.")
+    assert advanced.general.is_none()
+
+    let ok = form_errors(Profile { name: "A", user_name: "u", user_email: "e@x" })
+    assert !has_form_errors(ok)
+}
+
+test "extra config field helpers convert pairs to and from single line text" {
+    let pairs: Vec<ConfigPair> = [
+        ConfigPair { key: "core.autocrlf", value: "input" },
+        ConfigPair { key: "pull.rebase", value: "true" },
+    ]
+    let text = extra_config_to_field(pairs)
+    assert text == "core.autocrlf = input; pull.rebase = true"
+    let back = extra_config_from_field(text)
+    assert back.len() == 2
+    assert back[0] == pairs[0]
+    assert back[1] == pairs[1]
+
+    assert extra_config_to_field([]) == ""
+    assert extra_config_from_field("").len() == 0
+    assert extra_config_from_field("  core.editor = code --wait ; ").len() == 1
+    assert extra_config_from_field("  core.editor = code --wait ; ")[0].value == "code --wait"
+}
+
+test "format_hhmm formats local time from wall clock and offset" {
+    let ns_2104: i64 = 75_840_000_000_000
+    assert format_hhmm(ns_2104, 0) == "21:04"
+    assert format_hhmm(ns_2104, -18_000) == "16:04"
+    assert format_hhmm(ns_2104, 3600) == "22:04"
+    let ns_2330: i64 = 84_600_000_000_000
+    assert format_hhmm(ns_2330, 3600) == "00:30"
+    assert format_hhmm(ns_2330, -3600) == "22:30"
+    assert format_hhmm(0, 0) == "00:00"
+}
+
+test "report_tone follows success, error lines and warnings" {
+    let ok = ReportView { ok: true, lines: [ReportLine { status: .Warning, name: "Nota", message: "x" }] }
+    assert report_tone(ok) is .Ok
+    let failed = ReportView { ok: false, lines: [ReportLine { status: .Ok, name: "a", message: "" }, ReportLine { status: .Error, name: "b", message: "boom" }] }
+    assert report_tone(failed) is .Error
+    let warned = ReportView { ok: false, lines: [ReportLine { status: .Warning, name: "a", message: "nada" }] }
+    assert report_tone(warned) is .Warn
+}
+
+test "elide truncates safely with an ellipsis" {
+    assert elide("Trabajo", 20) == "Trabajo"
+    assert elide("ana.garcia@empresa.com", 19) == "ana.garcia@empre…"
+    assert elide("ana.garcia@empresa.com", 26) == "ana.garcia@empresa.com"
+    assert elide("abcdefgh", 5) == "ab…"
+    assert elide("abcdefgh", 4) == "a…"
+    assert elide("abcdefgh", 3) == "…"
+    assert elide("abcdefgh", 2) == "ab"
+    assert elide("abcdefgh", 1) == "a"
+    assert elide("abcdefgh", 0) == "abcdefgh"
+    assert elide("ñandú", 2) == "ñ"
+    assert elide("ñandú", 3) == "…"
+    assert elide("ñandú", 5) == "ñ…"
+    assert elide("ñandú", 7) == "ñandú"
+}
+
+test "list heights fit ten steps without scrolling and cap at 560" {
+    let with_msg: Vec<ReportLine> = []
+    for i in 0..5 {
+        with_msg.push(ReportLine { status: .Ok, name: "paso ${i}", message: "detalle" })
+    }
+    assert report_list_height(with_msg) == 248.0
+    let ten: Vec<ReportLine> = []
+    for i in 0..10 {
+        ten.push(ReportLine { status: .Ok, name: "paso ${i}", message: "detalle" })
+    }
+    assert report_list_height(ten) == 488.0
+    let eleven: Vec<ReportLine> = []
+    for i in 0..11 {
+        eleven.push(ReportLine { status: .Ok, name: "paso ${i}", message: "detalle" })
+    }
+    assert report_list_height(eleven) == 536.0
+    let no_msg: Vec<ReportLine> = [
+        ReportLine { status: .Ok, name: "a" },
+        ReportLine { status: .Ok, name: "b" },
+    ]
+    assert report_list_height(no_msg) == 64.0
+    assert report_list_height([]) == 56.0
+    let many: Vec<ReportLine> = []
+    for i in 0..12 {
+        many.push(ReportLine { status: .Ok, name: "paso ${i}", message: "detalle" })
+    }
+    assert report_list_height(many) == 560.0
+    let huge: Vec<ReportLine> = []
+    for i in 0..20 {
+        huge.push(ReportLine { status: .Ok, name: "paso ${i}", message: "detalle" })
+    }
+    assert report_list_height(huge) == 560.0
+
+    let items: Vec<PreviewItem> = []
+    for i in 0..5 {
+        items.push(PreviewItem { title: "cmd ${i}", detail: "detalle", kind: .Git })
+    }
+    assert preview_list_height(items) == 248.0
+    let ten_items: Vec<PreviewItem> = []
+    for i in 0..10 {
+        ten_items.push(PreviewItem { title: "cmd ${i}", detail: "detalle", kind: .Git })
+    }
+    assert preview_list_height(ten_items) == 488.0
+    assert preview_list_height([]) == 56.0
+    let many_items: Vec<PreviewItem> = []
+    for i in 0..12 {
+        many_items.push(PreviewItem { title: "cmd ${i}", detail: "detalle", kind: .Git })
+    }
+    assert preview_list_height(many_items) == 560.0
+    let bare_items: Vec<PreviewItem> = [PreviewItem { title: "cmd", detail: "", kind: .Git }]
+    assert preview_list_height(bare_items) == 56.0
+    assert palette_list_height(0) == 56.0
+    assert palette_list_height(5) == 228.0
+    assert palette_list_height(20) == 380.0
+}
+
+test "find_profile_index finds by id" {
+    let ps: Vec<Profile> = [
+        Profile { id: "p-1", name: "A" },
+        Profile { id: "p-2", name: "B" },
+    ]
+    assert find_profile_index(ps, "p-1") == .Some(0)
+    assert find_profile_index(ps, "p-2") == .Some(1)
+    assert find_profile_index(ps, "p-9").is_none()
+}
+
+test "profile_color is deterministic, case-insensitive and inside the identity palette" {
+    let c1 = profile_color("Trabajo")
+    let c2 = profile_color("  trabajo ")
+    assert c1 == c2
+    assert profile_color("Trabajo") == c1
+    let palette: Vec<ui.Color> = [
+        ui.Color.from_rgb(0xC8663F, 1.0),
+        ui.Color.from_rgb(0xC58A4C, 1.0),
+        ui.Color.from_rgb(0x7D8F4E, 1.0),
+        ui.Color.from_rgb(0x3E8C8A, 1.0),
+        ui.Color.from_rgb(0x9B5C8D, 1.0),
+        ui.Color.from_rgb(0x5B6AB0, 1.0),
+        ui.Color.from_rgb(0xB4543F, 1.0),
+        ui.Color.from_rgb(0xB8933A, 1.0),
+    ]
+    let samples: Vec<str> = ["Trabajo", "Personal", "Global", "Estudio", "Open Source", "Cliente", "Ana García"]
+    let seen: Vec<ui.Color> = []
+    for name in samples {
+        let c = profile_color(name)
+        let in_palette = false
+        for p in palette {
+            if p == c {
+                in_palette = true
+            }
+        }
+        assert in_palette
+        let known = false
+        for s in seen {
+            if s == c {
+                known = true
+            }
+        }
+        if !known {
+            seen.push(c)
+        }
+    }
+    assert seen.len() >= 2
+    assert profile_color("") == profile_color("   ")
+}
+
+test "draft_profile mirrors editor fields with trimming and optionals" {
+    let s = AppState {}
+    s.f_name.set("  Ana García  ")
+    s.f_gh.set(" ana-gh ")
+    s.f_git_name.set(" Ana ")
+    s.f_email.set(" ana@empresa.com ")
+    s.f_ssh.set(" ~/.ssh/id_ana ")
+    s.f_signing.set("   ")
+    s.f_branch.set(" main ")
+    s.f_extra.set("core.autocrlf = input; pull.rebase = true")
+    s.selected_id = .Some("p-9")
+    let d = draft_profile(s)
+    assert d.id == "p-9"
+    assert d.name == "Ana García"
+    assert d.gh_account == .Some("ana-gh")
+    assert d.user_name == "Ana"
+    assert d.user_email == "ana@empresa.com"
+    assert d.ssh_key_path == .Some("~/.ssh/id_ana")
+    assert d.signing_key == .None
+    assert d.default_branch == .Some("main")
+    assert d.extra_config.len() == 2
+    assert d.extra_config[0].key == "core.autocrlf" && d.extra_config[1].value == "true"
+    assert validate(d).len() == 0
+}
+
+test "identity_diff emits = unchanged, -/+ changed and + for unset values" {
+    let draft = Profile { name: "X", user_name: "Ana", user_email: "ana@empresa.com" }
+    let same = identity_diff(.Some("ana"), .Some("ANA@empresa.com"), draft)
+    assert same.len() == 2
+    assert same[0].sign == "=" && same[0].text == "user.name  ana"
+    assert same[1].sign == "=" && same[1].text == "user.email  ANA@empresa.com"
+
+    let changed = identity_diff(.Some("Otra"), .Some("otro@example.com"), draft)
+    assert changed.len() == 4
+    assert changed[0].sign == "-" && changed[0].text == "user.name  Otra"
+    assert changed[1].sign == "+" && changed[1].text == "user.name  Ana"
+    assert changed[2].sign == "-" && changed[2].text == "user.email  otro@example.com"
+    assert changed[3].sign == "+" && changed[3].text == "user.email  ana@empresa.com"
+
+    let unset = identity_diff(.None, .None, draft)
+    assert unset.len() == 2
+    assert unset[0].sign == "+" && unset[0].text == "user.name  Ana"
+    assert unset[1].sign == "+" && unset[1].text == "user.email  ana@empresa.com"
+
+    assert identity_diff(.None, .None, Profile { name: "Vacio" }).len() == 0
+}
+
+test "extra_preview_items drops identity git commands and keeps the rest" {
+    let p = Profile {
+        id: "p-1",
+        name: "Trabajo",
+        user_name: "octocat",
+        user_email: "octocat@example.com",
+        ssh_key_path: .Some("~/.ssh/id_work"),
+        gh_account: .Some("octocat"),
+        signing_key: .Some("KEY1"),
+        default_branch: .Some("main"),
+        extra_config: [ConfigPair { key: "core.autocrlf", value: "input" }],
+    }
+    let extras = extra_preview_items(p, "/tmp/ssh/config", true)
+    let titles: Vec<str> = []
+    for it in extras {
+        titles.push(it.title.clone())
+        assert !it.title.starts_with("git config --global user.name")
+        assert !it.title.starts_with("git config --global user.email")
+        assert !it.title.contains("--get user.email")
+    }
+    assert titles.len() == 6
+    assert titles[0].contains("user.signingkey")
+    assert titles[1].contains("commit.gpgsign")
+    assert titles[2].contains("init.defaultBranch")
+    assert titles[3].contains("core.autocrlf")
+    assert titles[4].contains("IdentityFile")
+    assert titles[5].contains("gh auth switch")
+}
+
+test "compact_preview_line shortens SSH rows and keeps other commands" {
+    let ssh_item = PreviewItem {
+        title: "Actualizar bloque gestionado en C:/Users/ana/.ssh/config → IdentityFile ~/.ssh/id_ana",
+        detail: "x",
+        kind: .Ssh,
+    }
+    assert compact_preview_line(ssh_item) == "~/.ssh/config → IdentityFile ~/.ssh/id_ana"
+    let git_item = PreviewItem { title: "git config --global init.defaultBranch \"main\"", detail: "", kind: .Git }
+    assert compact_preview_line(git_item) == "git config --global init.defaultBranch \"main\""
+    let gh_item = PreviewItem { title: "gh auth switch --user \"ana\"", detail: "", kind: .Gh }
+    assert compact_preview_line(gh_item) == "gh auth switch --user \"ana\""
+}
+
+test "palette_entries filters profiles and actions case-insensitively" {
+    let ps: Vec<Profile> = [
+        Profile { id: "p-1", name: "Trabajo", user_email: "trabajo@example.com" },
+        Profile { id: "p-2", name: "Personal", user_email: "personal@example.com" },
+    ]
+    let all = palette_entries(ps, "")
+    assert all.len() == 12
+    assert all[0].action == PaletteAction.SelectProfile && all[0].profile_id == "p-1"
+    assert all[0].title == "Cambiar a Trabajo"
+    assert all[1].action == PaletteAction.SelectProfile && all[1].profile_id == "p-2"
+    let has_settings = false
+    let has_about = false
+    let has_theme = false
+    for e in all {
+        if e.action == PaletteAction.GoSettings { has_settings = true }
+        if e.action == PaletteAction.GoAbout { has_about = true }
+        if e.action == PaletteAction.ToggleTheme { has_theme = true }
+    }
+    assert has_settings && has_about && has_theme
+
+    let trabajo = palette_entries(ps, "  TRABAJO ")
+    assert trabajo.len() == 1
+    assert trabajo[0].action == PaletteAction.SelectProfile && trabajo[0].profile_id == "p-1"
+
+    let nuevo = palette_entries(ps, "nuevo")
+    assert nuevo.len() == 1 && nuevo[0].action == PaletteAction.New
+
+    let by_hint = palette_entries(ps, "ctrl+s")
+    assert by_hint.len() == 1 && by_hint[0].action == PaletteAction.Save
+    let by_hint2 = palette_entries(ps, "ctrl+")
+    assert by_hint2.len() >= 3
+
+    let none = palette_entries(ps, "zzzz")
+    assert none.len() == 0
+}
+
+priv fn populated_state() -> AppState {
+    let s = AppState {}
+    let p1 = Profile {
+        id: "p-1",
+        name: "Trabajo",
+        user_name: "octocat",
+        user_email: "trabajo@example.com",
+        ssh_key_path: .Some("~/.ssh/id_ed25519_trabajo"),
+        gh_account: .Some("trabajo-gh"),
+        signing_key: .Some("~/.ssh/id_ed25519_trabajo"),
+        default_branch: .Some("main"),
+        extra_config: [ConfigPair { key: "core.autocrlf", value: "input" }],
+    }
+    let p2 = Profile { id: "p-2", name: "Personal", user_name: "octo", user_email: "personal@example.com" }
+    let first = p1.clone()
+    s.profiles = [p1, p2]
+    s.active_id = .Some("p-1")
+    load_form(mut s, first)
+    s.gh_accounts = ["trabajo-gh", "personal-gh"]
+    s.gh_found = true
+    s.undo_name = .Some("Personal")
+    s.drift_actual = .Some("otro@example.com")
+    s.global_name = .Some("Otra Persona")
+    s.global_email = .Some("otro@example.com")
+    s.ssh_path = "C:/Users/ana/.ssh/config"
+    s.config_path = "C:/Users/ana/AppData/Roaming/GitProfileSwitcher"
+    s.gh_hosts_path_value = "C:/Users/ana/AppData/Roaming/GitHub CLI/hosts.yml"
+    s.summary = "✓ Perfil aplicado · 21:04"
+    s.summary_tone = .Ok
+    s.report = ReportView {
+        title: "Resultado",
+        lines: [ReportLine { status: .Ok, name: "git user.name", message: "octocat" }],
+        final_line: "Perfil aplicado",
+        ok: true,
+        has_report: true,
+    }
+    s
+}
+
+priv fn check_draw_ok(s: AppState) {
+    let w = ui.Scene.open<Msg>(1024, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+    assert w.frames > 0
+}
+
+test "gui_draw renders empty state, populated form and creating in both themes" {
+    let empty = AppState {}
+    check_draw_ok(empty)
+    let empty_dark = AppState { settings: AppSettings { theme: "tinta" } }
+    check_draw_ok(empty_dark)
+
+    let populated = populated_state()
+    populated.show_advanced = true
+    check_draw_ok(populated)
+
+    let dark = populated_state()
+    dark.settings.theme = "tinta"
+    dark.show_advanced = true
+    check_draw_ok(dark)
+
+    let creating = populated_state()
+    creating.creating = true
+    creating.selected_id = .None
+    creating.drift_actual = .None
+    creating.errors = form_errors(Profile {})
+    creating.show_advanced = true
+    check_draw_ok(creating)
+
+    let invalid = populated_state()
+    invalid.f_email.set("sin-arroba")
+    invalid.errors = form_errors(draft_profile(invalid))
+    check_draw_ok(invalid)
+
+    // Selected profile is not the active one while git global drifted: no pass drift chip.
+    let other_selected = populated_state()
+    other_selected.active_id = .Some("p-2")
+    other_selected.drift_actual = .Some("otro@example.com")
+    check_draw_ok(other_selected)
+}
+
+test "pass_drift only reports drift for the active selected profile" {
+    assert pass_drift(.Some("p-1"), .Some("p-1"), .Some("otro@example.com")) == .Some("otro@example.com")
+    assert pass_drift(.Some("p-2"), .Some("p-1"), .Some("otro@example.com")).is_none()
+    assert pass_drift(.Some("p-2"), .None, .Some("otro@example.com")).is_none()
+    assert pass_drift(.None, .Some("p-1"), .Some("otro@example.com")).is_none()
+    assert pass_drift(.Some("p-1"), .Some("p-1"), .None).is_none()
+}
+
+test "plural helpers handle singular and plural counts" {
+    assert plural_profiles(0) == "0 perfiles"
+    assert plural_profiles(1) == "1 perfil"
+    assert plural_profiles(2) == "2 perfiles"
+    assert plural_imported(1) == "1 perfil importado"
+    assert plural_imported(2) == "2 perfiles importados"
+    assert plural_imported(0) == "0 perfiles importados"
+    assert plural_detected(1) == "1 perfil detectado"
+    assert plural_detected(3) == "3 perfiles detectados"
+    assert extra_config_chip(1) == "+1 config extra"
+    assert extra_config_chip(2) == "+2 config extra"
+}
+
+test "confirm_delete selects the active or first remaining profile" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-del")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = t.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("APPDATA", base)
+            std.sys.Env.Test.set("USERPROFILE", base)
+            std.sys.Env.Test.set("HOME", base)
+            let cfg = config_dir()
+            let p1 = Profile { id: "p-1", name: "Uno", user_name: "u1", user_email: "u1@x.com" }
+            let p2 = Profile { id: "p-2", name: "Dos", user_name: "u2", user_email: "u2@x.com" }
+            let p3 = Profile { id: "p-3", name: "Tres", user_name: "u3", user_email: "u3@x.com" }
+            assert save_profiles(cfg, [p1.clone(), p2.clone(), p3.clone()], .Some("p-1")).is_ok()
+            let s = AppState {}
+            s.profiles = [p1.clone(), p2.clone(), p3.clone()]
+            s.active_id = .Some("p-1")
+            load_form(mut s, p2)
+            s.delete_id = "p-2"
+            s.delete_name = "Dos"
+            s.modal = .ConfirmDelete
+            confirm_delete(mut s)
+            assert s.profiles.len() == 2
+            assert s.modal is .None
+            assert s.summary == "Perfil 'Dos' eliminado."
+            assert s.summary_tone == Tone.Ok
+            assert s.selected_id == .Some("p-1")
+            assert s.f_name.value == "Uno"
+            assert s.creating == false
+            assert !has_form_errors(s.errors)
+            assert s.active_id == .Some("p-1")
+
+            // Deleting the active profile clears it and selects the first remaining one.
+            load_form(mut s, p1)
+            s.delete_id = "p-1"
+            s.delete_name = "Uno"
+            s.modal = .ConfirmDelete
+            confirm_delete(mut s)
+            assert s.profiles.len() == 1
+            assert s.active_id.is_none()
+            assert s.selected_id == .Some("p-3")
+            assert s.f_name.value == "Tres"
+            assert s.summary == "Perfil 'Uno' eliminado."
+
+            // Deleting the last profile leaves the empty state.
+            load_form(mut s, p3)
+            s.delete_id = "p-3"
+            s.delete_name = "Tres"
+            s.modal = .ConfirmDelete
+            confirm_delete(mut s)
+            assert s.profiles.len() == 0
+            assert s.selected_id.is_none()
+            assert s.creating == false
+            assert s.f_name.value == ""
+            assert !has_form_errors(s.errors)
+            assert s.summary == "Perfil 'Tres' eliminado."
+            let loaded = load_profiles(cfg)
+            assert loaded.error.is_none()
+            assert loaded.data.profiles.len() == 0
+            assert loaded.data.active_profile_id.is_none()
+        }
+    }
+}
+
+test "clicking the Ctrl K pill opens the command palette" {
+    provide { std.sys.Host } {
+        let st = populated_state()
+        let w = ui.Scene.open<Msg>(512, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, gui_draw)
+        let pill = ui.key("root").child("shell").child("body").child("sidebar").child("side_body").child("list_head").child("palette_btn")
+        w.input_with(mut st, .Activate { id: pill }, gui_draw, |mut a, move m, move cmds| {
+            let c = move cmds
+            gui_on(mut a, move m, mut c)
+            c
+        })
+        assert st.palette_open
+        assert st.modal is .None
+    }
+}
+
+test "gui_draw renders settings, about, palette and every modal without traps" {
+    let settings = populated_state()
+    settings.tab = .Settings
+    check_draw_ok(settings)
+
+    let settings_dark = populated_state()
+    settings_dark.tab = .Settings
+    settings_dark.settings.theme = "tinta"
+    settings_dark.settings.reduce_motion = true
+    check_draw_ok(settings_dark)
+
+    let about = populated_state()
+    about.tab = .About
+    check_draw_ok(about)
+
+    let palette = populated_state()
+    palette.palette_open = true
+    palette.f_palette.set("tra")
+    check_draw_ok(palette)
+
+    let palette_empty = populated_state()
+    palette_empty.palette_open = true
+    palette_empty.f_palette.set("zzzz")
+    palette_empty.settings.theme = "tinta"
+    check_draw_ok(palette_empty)
+
+    let p = Profile {
+        id: "p-1",
+        name: "Trabajo",
+        user_name: "octocat",
+        user_email: "trabajo@example.com",
+        ssh_key_path: .Some("~/.ssh/id_ed25519_trabajo"),
+        gh_account: .Some("trabajo-gh"),
+        signing_key: .Some("~/.ssh/id_ed25519_trabajo"),
+        default_branch: .Some("main"),
+        extra_config: [ConfigPair { key: "core.autocrlf", value: "input" }],
+    }
+
+    let confirm = populated_state()
+    confirm.modal = .ConfirmApply
+    confirm.preview_items = preview(p, "C:/keys/ssh/config", true)
+    check_draw_ok(confirm)
+
+    let del = populated_state()
+    del.modal = .ConfirmDelete
+    del.delete_name = "Trabajo"
+    check_draw_ok(del)
+
+    let undo = populated_state()
+    undo.modal = .ConfirmUndo
+    check_draw_ok(undo)
+
+    let reset = populated_state()
+    reset.modal = .ConfirmResetSettings
+    reset.tab = .Settings
+    check_draw_ok(reset)
+
+    let ten_p = Profile {
+        id: "p-1",
+        name: "Trabajo",
+        user_name: "octocat",
+        user_email: "trabajo@example.com",
+        ssh_key_path: .Some("~/.ssh/id_ed25519_trabajo"),
+        gh_account: .Some("trabajo-gh"),
+        signing_key: .Some("~/.ssh/id_ed25519_trabajo"),
+        default_branch: .Some("main"),
+        extra_config: [
+            ConfigPair { key: "core.autocrlf", value: "input" },
+            ConfigPair { key: "pull.rebase", value: "true" },
+        ],
+    }
+    let ten_items = preview(ten_p, "C:/keys/ssh/config", true)
+    assert ten_items.len() == 10
+    let confirm_ten = populated_state()
+    confirm_ten.modal = .ConfirmApply
+    confirm_ten.preview_items = ten_items
+    check_draw_ok(confirm_ten)
+
+    let report = populated_state()
+    report.modal = .Report
+    report.report = ReportView {
+        title: "Resultado",
+        lines: [
+            ReportLine { status: .Ok, name: "git user.name", message: "octocat" },
+            ReportLine { status: .Ok, name: "git user.email", message: "trabajo@example.com" },
+            ReportLine { status: .Ok, name: "verificacion user.email", message: "Coincide con el perfil." },
+            ReportLine { status: .Ok, name: "ssh github.com", message: "Bloque actualizado." },
+            ReportLine { status: .Warning, name: "gh auth switch", message: "gh fallo: not logged in" },
+        ],
+        final_line: "Perfil aplicado",
+        ok: true,
+        has_report: true,
+    }
+    check_draw_ok(report)
+    let report_dark = populated_state()
+    report_dark.settings.theme = "tinta"
+    report_dark.modal = .Report
+    report_dark.report = report.report.clone()
+    check_draw_ok(report_dark)
+
+    let ten_lines: Vec<ReportLine> = [
+        ReportLine { status: .Ok, name: "git user.name", message: "Trabajo User" },
+        ReportLine { status: .Ok, name: "git user.email", message: "trabajo@example.com" },
+        ReportLine { status: .Ok, name: "verificacion user.email", message: "Coincide con el perfil." },
+        ReportLine { status: .Ok, name: "git user.signingkey", message: "~/.ssh/id_ed25519_trabajo" },
+        ReportLine { status: .Ok, name: "git commit.gpgsign", message: "true" },
+        ReportLine { status: .Ok, name: "git init.defaultBranch", message: "main" },
+        ReportLine { status: .Ok, name: "git core.autocrlf", message: "input" },
+        ReportLine { status: .Ok, name: "git pull.rebase", message: "true" },
+        ReportLine { status: .Ok, name: "ssh github.com", message: "Bloque actualizado." },
+        ReportLine { status: .Ok, name: "gh auth switch", message: "Cuenta activa: trabajo-gh." },
+    ]
+    assert report_list_height(ten_lines) == 488.0
+    let report_ten = populated_state()
+    report_ten.modal = .Report
+    report_ten.report = ReportView { title: "Resultado", lines: ten_lines, final_line: "Perfil aplicado", ok: true, has_report: true }
+    check_draw_ok(report_ten)
+    let report_ten_dark = populated_state()
+    report_ten_dark.settings.theme = "tinta"
+    report_ten_dark.modal = .Report
+    report_ten_dark.report = report_ten.report.clone()
+    check_draw_ok(report_ten_dark)
+}

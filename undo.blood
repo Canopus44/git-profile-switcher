@@ -1,0 +1,191 @@
+namespace gitprofileswitcher
+
+/// Previous value of one git key: Some(v) restores it, None unsets the key.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UndoEntry {
+    pub key: str
+    pub value: Option<str> = .None
+}
+
+/// Everything an apply is about to change, captured before it runs and saved after it succeeds.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UndoSnapshot {
+    pub profile_id: str = ""
+    pub profile_name: str = ""
+    pub timestamp: u64 = 0
+    pub active_profile_id: Option<str> = .None
+    pub git_entries: Vec<UndoEntry> = []
+    pub ssh_path: str = ""
+    pub ssh_text: Option<str> = .None
+}
+
+/// Read-only capture of the current global git keys, active id and raw SSH config.
+pub fn capture_snapshot(profile: Profile, active_profile_id: Option<str>, ssh_config_path: str, run: (str, Vec<str>, u64) -> ProcResult) -> UndoSnapshot needs { std.sys.Fs, std.sys.Clock } {
+    let entries: Vec<UndoEntry> = []
+    capture_entry(mut entries, run, "user.name")
+    capture_entry(mut entries, run, "user.email")
+    if profile.signing_key is .Some(_) {
+        capture_entry(mut entries, run, "user.signingkey")
+        capture_entry(mut entries, run, "commit.gpgsign")
+    }
+    if profile.default_branch is .Some(_) {
+        capture_entry(mut entries, run, "init.defaultBranch")
+    }
+    for pair in profile.extra_config {
+        capture_entry(mut entries, run, pair.key)
+    }
+    UndoSnapshot {
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        timestamp: std.sys.Clock.now(),
+        active_profile_id: active_profile_id.clone(),
+        git_entries: entries,
+        ssh_path: ssh_config_path.clone(),
+        ssh_text: read_ssh_raw(ssh_config_path),
+    }
+}
+
+priv fn capture_entry(mut entries: Vec<UndoEntry>, run: (str, Vec<str>, u64) -> ProcResult, key: str) {
+    let prev = git_get_global(run, key)
+    entries.push(UndoEntry { key: key.clone(), value: prev })
+}
+
+/// Persist undo.json atomically in the config dir.
+pub fn save_snapshot(config_dir: str, snapshot: UndoSnapshot) -> Result<(), str> needs { std.sys.Fs } {
+    let json = std.json.encode_pretty(snapshot)
+    std.sys.Fs.make_dir_all(config_dir) catch {
+        e => return .Err("No se pudo crear la carpeta ${config_dir}: ${e}"),
+    }
+    std.sys.write_text(undo_path(config_dir), json) catch {
+        e => return .Err("No se pudo guardar ${UNDO_FILE}: ${e}"),
+    }
+    .Ok(())
+}
+
+/// Read undo.json; None when missing, unreadable or corrupt.
+pub fn load_undo(config_dir: str) -> Option<UndoSnapshot> needs { std.sys.Fs } {
+    let path = undo_path(config_dir)
+    let exists = match exists_result(path) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let text = match read_text_result(path) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let snapshot = std.json.decode<UndoSnapshot>(text) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(snapshot)
+}
+
+priv fn clear_undo(config_dir: str) -> bool needs { std.sys.Fs } {
+    let path = undo_path(config_dir)
+    let exists = match exists_result(path) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !exists {
+        return true
+    }
+    match try { std.sys.Fs.remove(path)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Restore a saved snapshot through `run`: git keys, SSH text, active profile id; deletes undo.json on success.
+pub fn undo_with(config_dir: str, run: (str, Vec<str>, u64) -> ProcResult) -> ApplyReport needs { std.sys.Fs } {
+    let snapshot = match load_undo(config_dir) {
+        .Some(s) => s,
+        .None => return ApplyReport {
+            steps: [StepResult { name: "Deshacer", status: .Error, message: "No hay cambios para deshacer." }],
+            success: false,
+        },
+    }
+    let steps: Vec<StepResult> = []
+
+    for entry in move snapshot.git_entries {
+        match entry.value {
+            .Some(v) => {
+                let r = git_set_global(run, entry.key, v)
+                if r.ok {
+                    steps.push(StepResult { name: "git ${entry.key}", status: .Ok, message: v.clone() })
+                } else {
+                    steps.push(StepResult { name: "git ${entry.key}", status: .Error, message: "git fallo: ${proc_message(r)}" })
+                }
+            }
+            .None => {
+                let r = git_unset_global(run, entry.key)
+                let _ = r
+                steps.push(StepResult { name: "git ${entry.key}", status: .Ok, message: "(valor eliminado)" })
+            }
+        }
+    }
+
+    match snapshot.ssh_text {
+        .Some(text) => {
+            let w = write_ssh_text(snapshot.ssh_path, text)
+            if w.ok {
+                steps.push(StepResult { name: "ssh github.com", status: .Ok, message: "Archivo SSH restaurado." })
+            } else {
+                steps.push(StepResult { name: "ssh github.com", status: .Error, message: w.error ?? "Error desconocido." })
+            }
+        }
+        .None => {
+            steps.push(StepResult { name: "ssh github.com", status: .Ok, message: "No habia archivo SSH previo; se deja sin cambios." })
+        }
+    }
+
+    let label: str = if snapshot.active_profile_id is .Some(id) { id.clone() } else { "(ninguno)" }
+    let loaded = load_profiles(config_dir)
+    match loaded.error {
+        .Some(msg) => {
+            steps.push(StepResult { name: "perfil activo", status: .Error, message: "No se pudo leer ${PROFILES_FILE}: ${msg}" })
+        }
+        .None => {
+            match save_profiles(config_dir, loaded.data.profiles, snapshot.active_profile_id) {
+                .Ok(_) => steps.push(StepResult { name: "perfil activo", status: .Ok, message: label }),
+                .Err(e) => steps.push(StepResult { name: "perfil activo", status: .Error, message: e }),
+            }
+        }
+    }
+
+    let success = report_success(steps)
+    if success {
+        let _ = clear_undo(config_dir)
+    }
+    ApplyReport { steps, success }
+}
+
+/// Undo through the live git process.
+pub fn undo(config_dir: str) -> ApplyReport needs { std.sys.Process, std.sys.Fs } {
+    undo_with(config_dir, { exe, args, t => run_live(exe, args, t) })
+}
+
+/// Full apply through `run`: capture a snapshot first, apply, keep undo.json only on success.
+pub fn apply_profile_with(config_dir: str, profile: Profile, active_id: Option<str>, opts: ApplyOptions, run: (str, Vec<str>, u64) -> ProcResult) -> ApplyReport needs { std.sys.Fs, std.sys.Clock } {
+    let snapshot = capture_snapshot(profile, active_id, opts.ssh_config_path, run)
+    let report = apply_with(profile, opts, run)
+    if report.success {
+        match save_snapshot(config_dir, snapshot) {
+            .Ok(_) => {}
+            .Err(e) => report.steps.push(StepResult {
+                name: "deshacer",
+                status: .Warning,
+                message: "No se pudo guardar el punto de deshacer: ${e}",
+            }),
+        }
+    }
+    report
+}
+
+/// Full UI apply through the live git process; keeps undo.json only when apply succeeds.
+pub fn apply_profile(config_dir: str, profile: Profile, active_id: Option<str>, opts: ApplyOptions) -> ApplyReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    apply_profile_with(config_dir, profile, active_id, opts, { exe, args, t => run_live(exe, args, t) })
+}

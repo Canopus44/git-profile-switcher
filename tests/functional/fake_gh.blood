@@ -1,0 +1,31 @@
+namespace gitprofileswitcher.fakegh
+
+priv fn read_log(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = match try { std.sys.Fs.exists(path)? } {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+/// Functional-test helper for `gh`: logs argv to FAKE_GH_LOG and prints "fake gh ok".
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let line = "${std.text.join(args, " ")}\n"
+    if std.sys.Env.var("FAKE_GH_LOG") is .Some(path) && !path.trim().is_empty() {
+        let prev: str = match read_log(path) {
+            .Some(t) => t,
+            .None => "",
+        }
+        let _ = try { std.sys.write_text(path, "${prev}${line}")? }
+    }
+    let _ = try { std.sys.Stdio.write_out("fake gh ok\n")? }
+    0
+}

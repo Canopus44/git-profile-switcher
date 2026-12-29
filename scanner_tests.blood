@@ -1,0 +1,352 @@
+namespace gitprofileswitcher
+
+test "scan global identity only returns a single Global profile" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-global")?
+        defer std.test.TempDir.close_quiet(move home)
+        std.sys.write_text(home.join(".gitconfig")?, "[user]\n    name = Octo Cat\n    email = octocat@ejemplo.com\n[core]\n    editor = vim\n")?
+
+        let result = scan(home.path(), "")
+        assert result.profiles.len() == 1
+        let p = result.profiles[0]
+        assert p.name == "Global"
+        assert p.user_email == "octocat@ejemplo.com"
+        assert p.user_name == "Octo Cat"
+        assert p.ssh_key_path.is_none()
+        assert p.gh_account.is_none()
+        assert result.gh_accounts.len() == 0
+        assert result.notes.len() == 0
+    }
+}
+
+test "scan includeIf work and personal returns two profiles with ssh keys" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-include")?
+        defer std.test.TempDir.close_quiet(move home)
+        let ssh_dir = home.join(".ssh")?
+        std.sys.Fs.make_dir_all(ssh_dir)?
+        std.sys.write_text(home.join(".gitconfig-work")?, "[user]\n    name = Octo Work\n    email = octocat@empresa.com\n")?
+        std.sys.write_text(home.join(".gitconfig-personal")?, "[user]\n    name = Octo Personal\n    email = octocat@ejemplo.com\n")?
+        std.sys.write_text(home.join(".ssh/id_ed25519_work")?, "")?
+        std.sys.write_text(home.join(".ssh/id_ed25519_personal")?, "")?
+        let hp = home.path()
+        let cfg = "[includeIf \"gitdir:C:/trabajo/\"]\n    path = ${std.path.join(hp, ".gitconfig-work")}\n[includeIf \"gitdir:C:/personal/\"]\n    path = ${std.path.join(hp, ".gitconfig-personal")}\n"
+        std.sys.write_text(home.join(".gitconfig")?, cfg)?
+
+        let result = scan(hp, "")
+        assert result.profiles.len() == 2
+        let work_ssh = std.path.join(std.path.join(hp, ".ssh"), "id_ed25519_work")
+        let personal_ssh = std.path.join(std.path.join(hp, ".ssh"), "id_ed25519_personal")
+        let work_found = false
+        let personal_found = false
+        for p in result.profiles {
+            if p.name == "Work" {
+                work_found = true
+                assert p.user_email == "octocat@empresa.com"
+                assert p.user_name == "Octo Work"
+                assert p.ssh_key_path == .Some(work_ssh.clone())
+                assert p.gh_account.is_none()
+            } else if p.name == "Personal" {
+                personal_found = true
+                assert p.user_email == "octocat@ejemplo.com"
+                assert p.user_name == "Octo Personal"
+                assert p.ssh_key_path == .Some(personal_ssh.clone())
+            }
+        }
+        assert work_found && personal_found
+        assert result.notes.len() == 0
+    }
+}
+
+test "scan dedupes emails case-insensitively and warns on missing include" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-dup")?
+        defer std.test.TempDir.close_quiet(move home)
+        std.sys.write_text(home.join(".gitconfig-a")?, "[user]\n    name = Octo A\n    email = octocat@ejemplo.com\n")?
+        std.sys.write_text(home.join(".gitconfig-b")?, "[user]\n    name = Octo B\n    email = OCTOCAT@ejemplo.com\n")?
+        let hp = home.path()
+        let missing = std.path.join(hp, ".gitconfig-no-existe")
+        let cfg = "[includeIf \"gitdir:C:/a/\"]\n    path = ${std.path.join(hp, ".gitconfig-a")}\n[includeIf \"gitdir:C:/b/\"]\n    path = ${std.path.join(hp, ".gitconfig-b")}\n[includeIf \"gitdir:C:/roto/\"]\n    path = ${missing}\n"
+        std.sys.write_text(home.join(".gitconfig")?, cfg)?
+
+        let result = scan(hp, "")
+        assert result.profiles.len() == 1
+        assert result.profiles[0].user_email == "octocat@ejemplo.com"
+        assert result.profiles[0].name == "A"
+        assert result.notes.len() == 1
+        assert result.notes[0] == "No se pudo leer el perfil incluido '${missing}'."
+    }
+}
+
+test "scan gh hosts returns accounts without tokens" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-gh")?
+        defer std.test.TempDir.close_quiet(move home)
+        let hosts = home.join("hosts.yml")?
+        let yaml = """
+            github.com:
+                git_protocol: https
+                users:
+                    octocat:
+                    octo-work:
+                user: octocat
+                oauth_token: ghp_SuperSecretTokenValue
+            """
+        std.sys.write_text(hosts, yaml)?
+        let result = scan(home.path(), hosts)
+        assert result.profiles.len() == 0
+        assert result.gh_accounts.len() == 2
+        assert result.gh_accounts[0] == "octocat"
+        assert result.gh_accounts[1] == "octo-work"
+        let joined = std.text.join(result.gh_accounts, "\n")
+        assert !joined.contains("ghp_")
+        assert !joined.contains("SuperSecret")
+        assert result.notes.len() == 1
+        assert result.notes[0] == "No se encontro ~/.gitconfig en este equipo."
+    }
+}
+
+test "scan gh hosts parsing stops at low indent and skips comments" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-gh2")?
+        defer std.test.TempDir.close_quiet(move home)
+        let hosts = home.join("hosts.yml")?
+        let yaml = """
+            github.com:
+                users:
+                    octocat:
+                    #commented:
+                    extra: value
+                user: not-account
+            other:
+                users:
+                    second:
+            enterprise:
+                oauth_token: ghp_token
+            """
+        std.sys.write_text(hosts, yaml)?
+        let result = scan(home.path(), hosts)
+        assert result.gh_accounts.len() == 2
+        assert result.gh_accounts[0] == "octocat"
+        assert result.gh_accounts[1] == "second"
+        let joined = std.text.join(result.gh_accounts, "\n")
+        assert !joined.contains("commented")
+        assert !joined.contains("not-account")
+        assert !joined.contains("ghp_")
+    }
+}
+
+test "scan missing gitconfig notes it and missing gh hosts is silent" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-missing")?
+        defer std.test.TempDir.close_quiet(move home)
+        let result = scan(home.path(), home.join("no-hosts.yml")?)
+        assert result.profiles.len() == 0
+        assert result.gh_accounts.len() == 0
+        assert result.notes.len() == 1
+        assert result.notes[0] == "No se encontro ~/.gitconfig en este equipo."
+    }
+}
+
+test "scan unreadable gitconfig and gh hosts report spanish notes" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-unreadable")?
+        defer std.test.TempDir.close_quiet(move home)
+        let bad: Vec<u8> = [0xFF, 0xFE, 0x00]
+        std.sys.Fs.write(home.join(".gitconfig")?, bad)?
+        std.sys.Fs.write(home.join("hosts.yml")?, bad)?
+        let result = scan(home.path(), home.join("hosts.yml")?)
+        assert result.profiles.len() == 0
+        assert result.gh_accounts.len() == 0
+        assert result.notes.len() == 2
+        assert result.notes[0] == "No se pudo leer .gitconfig: el archivo no es UTF-8 valido."
+        assert result.notes[1] == "No se pudo leer hosts.yml de gh: el archivo no es UTF-8 valido."
+    }
+}
+
+test "scan notes includeIf without path and include without email" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-notes")?
+        defer std.test.TempDir.close_quiet(move home)
+        let hp = home.path()
+        let no_email = std.path.join(hp, ".gitconfig-noemail")
+        std.sys.write_text(home.join(".gitconfig-noemail")?, "[user]\n    name = Sin Correo\n")?
+        let cfg = "[includeIf \"gitdir:C:/x/\"]\n    path =\n[includeIf \"gitdir:C:/y/\"]\n    path = ${no_email}\n"
+        std.sys.write_text(home.join(".gitconfig")?, cfg)?
+        let result = scan(hp, "")
+        assert result.profiles.len() == 0
+        assert result.notes.len() == 2
+        assert result.notes[0] == "includeIf sin un 'path' valido; se omitio."
+        assert result.notes[1] == "No se pudo leer el perfil incluido '${no_email}'."
+    }
+}
+
+test "scan derives profile names from included file names" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-names")?
+        defer std.test.TempDir.close_quiet(move home)
+        let hp = home.path()
+        let sub = home.join("sub")?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(std.path.join(sub, ".gitconfig"), "[user]\n    name = A\n    email = a@x.com\n")?
+        std.sys.write_text(home.join(".gitconfig--_ foo")?, "[user]\n    name = B\n    email = b@x.com\n")?
+        std.sys.write_text(home.join("customcfg")?, "[user]\n    name = C\n    email = c@x.com\n")?
+        std.sys.write_text(home.join(".gitconfig-noat")?, "[user]\n    name = D\n    email = not-an-email\n")?
+        let self_path = std.path.join(sub, ".gitconfig")
+        let cfg = "[includeIf \"gitdir:C:/1/\"]\n    path = ${self_path}\n[includeIf \"gitdir:C:/2/\"]\n    path = ${std.path.join(hp, ".gitconfig--_ foo")}\n[includeIf \"gitdir:C:/3/\"]\n    path = ${std.path.join(hp, "customcfg")}\n[includeIf \"gitdir:C:/4/\"]\n    path = ${std.path.join(hp, ".gitconfig-noat")}\n"
+        // Main file has includes plus a global identity that must not duplicate a@x.com.
+        std.sys.write_text(home.join(".gitconfig")?, "${cfg}[user]\n    name = Glob\n    email = A@X.COM\n")?
+
+        let result = scan(hp, "")
+        assert result.profiles.len() == 3
+        assert result.profiles[0].name == "Perfil 1" && result.profiles[0].user_email == "a@x.com"
+        assert result.profiles[1].name == "Foo" && result.profiles[1].user_email == "b@x.com"
+        assert result.profiles[2].name == "Customcfg" && result.profiles[2].user_email == "c@x.com"
+    }
+}
+
+test "scan resolves relative includeIf paths against home" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-relative")?
+        defer std.test.TempDir.close_quiet(move home)
+        std.sys.write_text(home.join(".gitconfig-relativo")?, "[user]\n    name = Relativo\n    email = relativo@x.com\n")?
+        let cfg = "[includeIf \"gitdir:C:/rel/\"]\n    path = .gitconfig-relativo\n"
+        std.sys.write_text(home.join(".gitconfig")?, cfg)?
+        let result = scan(home.path(), "")
+        assert result.profiles.len() == 1
+        assert result.profiles[0].name == "Relativo"
+        assert result.profiles[0].user_email == "relativo@x.com"
+        assert result.profiles[0].user_name == "Relativo"
+        assert result.notes.len() == 0
+    }
+}
+
+test "scan appends Global when its email differs and expands tilde paths" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-tilde")?
+        defer std.test.TempDir.close_quiet(move home)
+        std.sys.write_text(home.join(".gitconfig-work")?, "[user]\n    name = Work\n    email = work@x.com\n")?
+        std.sys.write_text(home.join(".gitconfig-other")?, "[user]\n    name = Other\n    email = other@x.com\n")?
+        let cfg = "[includeIf \"gitdir:~/work/\"]\n    path = ~/.gitconfig-work\n[includeIf \"gitdir:~/other/\"]\n    path = ~\\.gitconfig-other\n[user]\n    name = Glob\n    email = glob@x.com\n"
+        std.sys.write_text(home.join(".gitconfig")?, cfg)?
+        let result = scan(home.path(), "")
+        assert result.profiles.len() == 3
+        assert result.profiles[0].name == "Work" && result.profiles[0].user_email == "work@x.com" && result.profiles[0].user_name == "Work"
+        assert result.profiles[1].name == "Other" && result.profiles[1].user_email == "other@x.com"
+        assert result.profiles[2].name == "Global" && result.profiles[2].user_email == "glob@x.com" && result.profiles[2].user_name == "Glob"
+    }
+}
+
+test "scan matches ssh keys case-insensitively sorted and skips pub and dirs" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-keys")?
+        defer std.test.TempDir.close_quiet(move home)
+        let ssh_dir = home.join(".ssh")?
+        std.sys.Fs.make_dir_all(ssh_dir)?
+        std.sys.write_text(home.join(".ssh/id_rsa_work")?, "")?
+        std.sys.write_text(home.join(".ssh/id_ed25519_work")?, "")?
+        std.sys.write_text(home.join(".ssh/id_ed25519_work.pub")?, "ssh-ed25519 AAAA")?
+        std.sys.Fs.make_dir_all(home.join(".ssh/id_ed25519_dir")?)?
+        let hp = home.path()
+        std.sys.write_text(home.join(".gitconfig-work")?, "[user]\n    name = W\n    email = work@x.com\n")?
+        std.sys.write_text(home.join(".gitconfig-dir")?, "[user]\n    name = D\n    email = dir@x.com\n")?
+        std.sys.write_text(home.join(".gitconfig-extra")?, "[user]\n    name = E\n    email = extra@x.com\n")?
+        let cfg = "[includeIf \"gitdir:C:/w/\"]\n    path = ${std.path.join(hp, ".gitconfig-work")}\n[includeIf \"gitdir:C:/d/\"]\n    path = ${std.path.join(hp, ".gitconfig-dir")}\n[includeIf \"gitdir:C:/e/\"]\n    path = ${std.path.join(hp, ".gitconfig-extra")}\n"
+        std.sys.write_text(home.join(".gitconfig")?, cfg)?
+
+        let work_key = std.path.join(std.path.join(hp, ".ssh"), "id_ed25519_work")
+        let result = scan(hp, "")
+        assert result.profiles.len() == 3
+        for p in result.profiles {
+            if p.name == "Work" {
+                if p.ssh_key_path is .Some(k) {
+                    assert k == work_key
+                } else {
+                    assert false
+                }
+            } else if p.name == "Dir" {
+                assert p.ssh_key_path.is_none()
+            } else if p.name == "Extra" {
+                assert p.ssh_key_path.is_none()
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "scan single profile and single key fall back to that key" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-fallback")?
+        defer std.test.TempDir.close_quiet(move home)
+        std.sys.Fs.make_dir_all(home.join(".ssh")?)?
+        std.sys.write_text(home.join(".ssh/id_ed25519_custom")?, "")?
+        std.sys.write_text(home.join(".ssh/id_ed25519_custom.pub")?, "")?
+        let hp = home.path()
+        std.sys.write_text(home.join(".gitconfig-solo")?, "[user]\n    name = Solo\n    email = solo@x.com\n")?
+        let cfg = "[includeIf \"gitdir:C:/s/\"]\n    path = ${std.path.join(hp, ".gitconfig-solo")}\n"
+        std.sys.write_text(home.join(".gitconfig")?, cfg)?
+        let result = scan(hp, "")
+        assert result.profiles.len() == 1
+        assert result.profiles[0].name == "Solo"
+        assert result.profiles[0].ssh_key_path == .Some(std.path.join(std.path.join(hp, ".ssh"), "id_ed25519_custom"))
+    }
+}
+
+test "scan only pub keys yields no ssh key" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-pubonly")?
+        defer std.test.TempDir.close_quiet(move home)
+        std.sys.Fs.make_dir_all(home.join(".ssh")?)?
+        std.sys.write_text(home.join(".ssh/id_ed25519_work.pub")?, "")?
+        std.sys.write_text(home.join(".gitconfig")?, "[user]\n    name = Octo\n    email = octo@x.com\n")?
+        let result = scan(home.path(), "")
+        assert result.profiles.len() == 1
+        assert result.profiles[0].ssh_key_path.is_none()
+    }
+}
+
+test "merge keeps existing profiles and appends new discovered ones" {
+    provide { std.sys.Host } {
+        let home = std.test.TempDir.with_prefix("gps-scan-merge")?
+        defer std.test.TempDir.close_quiet(move home)
+        let hp = home.path()
+        std.sys.write_text(home.join(".gitconfig-extra")?, "[user]\n    name = Octo Extra\n    email = extra@ejemplo.com\n")?
+        let cfg = "[includeIf \"gitdir:C:/e/\"]\n    path = ${std.path.join(hp, ".gitconfig-extra")}\n[user]\n    name = Octo Cat\n    email = octocat@ejemplo.com\n"
+        std.sys.write_text(home.join(".gitconfig")?, cfg)?
+        let existing = Profile { id: "p-mio", name: "Mio", user_name: "Octo", user_email: "octocat@ejemplo.com" }
+        let cfg_dir = home.join("cfg")?
+        assert save_profiles(cfg_dir, [existing], .Some("p-mio")).is_ok()
+
+        let loaded = load_profiles(cfg_dir)
+        assert loaded.error.is_none()
+        let discovered = scan(hp, "")
+        assert discovered.profiles.len() == 2
+        let merged = merge(loaded.data.profiles, discovered.profiles)
+        assert merged.len() == 2
+        assert merged[0].id == "p-mio"
+        assert merged[0].name == "Mio"
+        assert merged[1].name == "Extra"
+        assert merged[1].user_email == "extra@ejemplo.com"
+        assert merged[1].id != "p-mio" && merged[1].id.starts_with("p-")
+        assert merged[1].signing_key.is_none() && merged[1].default_branch.is_none() && merged[1].extra_config.len() == 0
+        assert load_profiles(cfg_dir).data.active_profile_id == .Some("p-mio")
+    }
+}
+
+test "merge skips blank discovered emails and existing blank email wins" {
+    provide { std.sys.Host } {
+        let existing = Profile { id: "p-1", name: "Mio", user_name: "u", user_email: "  " }
+        let discovered: Vec<DiscoveredProfile> = [
+            DiscoveredProfile { name: "Blank", user_name: "x", user_email: "   ", ssh_key_path: .None, gh_account: .None },
+            DiscoveredProfile { name: "Blank2", user_name: "x", user_email: "", ssh_key_path: .None, gh_account: .None },
+            DiscoveredProfile { name: "Nuevo", user_name: "y", user_email: "nuevo@x.com", ssh_key_path: .Some("k"), gh_account: .Some("gh") },
+        ]
+        let merged = merge([existing], discovered)
+        assert merged.len() == 2
+        assert merged[0].id == "p-1"
+        assert merged[1].name == "Nuevo"
+        assert merged[1].ssh_key_path == .Some("k")
+        assert merged[1].gh_account == .Some("gh")
+    }
+}

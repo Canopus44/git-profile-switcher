@@ -1,0 +1,64 @@
+namespace gitprofileswitcher
+
+/// Existing profiles win by email (case-insensitive, verbatim); discovered ones only fill gaps.
+pub fn merge(existing: [Profile], discovered: [DiscoveredProfile]) -> Vec<Profile> needs { std.sys.Clock, std.sys.Random } {
+    let emails = Set.new<str>()
+    let merged: Vec<Profile> = []
+    for p in existing {
+        emails.insert(std.text.lower(p.user_email))
+        merged.push(p.clone())
+    }
+    for d in discovered {
+        if d.user_email.trim().is_empty() {
+            continue
+        }
+        let key = std.text.lower(d.user_email)
+        if emails.contains(key) {
+            continue
+        }
+        emails.insert(key)
+        merged.push(Profile {
+            id: new_id(),
+            name: d.name.clone(),
+            user_name: d.user_name.clone(),
+            user_email: d.user_email.clone(),
+            ssh_key_path: d.ssh_key_path.clone(),
+            gh_account: d.gh_account.clone(),
+        })
+    }
+    merged
+}
+
+/// Combine existing profiles with imported backup profiles: existing wins by email (case-insensitive),
+/// imported ones keep their id (a fresh id when blank) and are appended in order.
+pub fn merge_profiles(existing: [Profile], imported: [Profile]) -> Vec<Profile> needs { std.sys.Clock, std.sys.Random } {
+    let emails = Set.new<str>()
+    let merged: Vec<Profile> = []
+    for p in existing {
+        emails.insert(std.text.lower(p.user_email))
+        merged.push(p.clone())
+    }
+    for p in imported {
+        if p.user_email.trim().is_empty() {
+            continue
+        }
+        let key = std.text.lower(p.user_email)
+        if emails.contains(key) {
+            continue
+        }
+        emails.insert(key)
+        let id = if p.id.is_empty() { new_id() } else { p.id.clone() }
+        merged.push(Profile {
+            id,
+            name: p.name.clone(),
+            user_name: p.user_name.clone(),
+            user_email: p.user_email.clone(),
+            ssh_key_path: p.ssh_key_path.clone(),
+            gh_account: p.gh_account.clone(),
+            signing_key: p.signing_key.clone(),
+            default_branch: p.default_branch.clone(),
+            extra_config: p.extra_config.clone(),
+        })
+    }
+    merged
+}

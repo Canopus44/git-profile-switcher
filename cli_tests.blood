@@ -1,0 +1,87 @@
+namespace gitprofileswitcher
+
+priv fn cli_sample_profiles() -> Vec<Profile> {
+    [
+        Profile { id: "p-aaaa1111", name: "Trabajo", user_name: "trabajo", user_email: "trabajo@example.com" },
+        Profile { id: "p-aaaa2222", name: "Personal", user_name: "personal", user_email: "personal@example.com" },
+        Profile { id: "p-bbbb3333", name: "Otro", user_name: "otro", user_email: "otro@example.com" },
+    ]
+}
+
+test "resolve_profile matches name case-insensitively, id and unique id prefix" {
+    let ps = cli_sample_profiles()
+    let by_name = resolve_profile(ps, "  TRABAJO  ")
+    assert by_name is .Found { index: 0 }
+    let by_id = resolve_profile(ps, "p-bbbb3333")
+    assert by_id is .Found { index: 2 }
+    let by_prefix = resolve_profile(ps, "p-bbbb")
+    assert by_prefix is .Found { index: 2 }
+    let missing = resolve_profile(ps, "nope")
+    assert missing is .NotFound
+    let empty = resolve_profile(ps, "   ")
+    assert empty is .NotFound
+}
+
+test "resolve_profile reports ambiguous id prefixes with candidates" {
+    let ps = cli_sample_profiles()
+    let ambiguous = resolve_profile(ps, "p-aaaa")
+    match ambiguous {
+        .Ambiguous { candidates } => {
+            assert candidates.len() == 2
+            assert candidates[0].contains("Trabajo")
+            assert candidates[1].contains("Personal")
+        }
+        .Found { .. } => assert false,
+        .NotFound => assert false,
+    }
+}
+
+test "format_list_line marks active profile with asterisk" {
+    let p = Profile { id: "p-1", name: "Trabajo", user_email: "trabajo@example.com" }
+    assert format_list_line(p, true) == "* Trabajo | trabajo@example.com | p-1"
+    assert format_list_line(p, false) == "- Trabajo | trabajo@example.com | p-1"
+}
+
+test "format_step_line uses ok, warn and error tags" {
+    let ok = StepResult { name: "git user.name", status: .Ok, message: "octocat" }
+    let warn = StepResult { name: "gh auth switch", status: .Warning, message: "gh fallo: x" }
+    let err = StepResult { name: "Validacion", status: .Error, message: "El nombre es obligatorio." }
+    assert format_step_line(ok) == "[ok] git user.name: octocat"
+    assert format_step_line(warn) == "[warn] gh auth switch: gh fallo: x"
+    assert format_step_line(err) == "[error] Validacion: El nombre es obligatorio."
+}
+
+test "status_lines reports no active profile" {
+    let ps = cli_sample_profiles()
+    let none = status_lines(ps, .None, .None)
+    assert none.len() == 1
+    assert none[0] == "Sin perfil activo"
+    let unknown = status_lines(ps, .Some("p-missing"), .Some("x@y.com"))
+    assert unknown.len() == 1
+    assert unknown[0] == "Sin perfil activo"
+}
+
+test "status_lines reports synced and drifted states" {
+    let ps = cli_sample_profiles()
+    let active: Option<str> = .Some("p-aaaa1111")
+    let synced = status_lines(ps, active, .Some("  TRABAJO@example.com "))
+    assert synced.len() == 2
+    assert synced[0] == "Perfil activo: Trabajo (trabajo@example.com)"
+    assert synced[1] == "Sincronizado."
+
+    let drifted = status_lines(ps, .Some("p-aaaa1111"), .Some("otro@example.com"))
+    assert drifted.len() == 2
+    assert drifted[1] == "Desincronizado: git global = otro@example.com"
+
+    let empty = status_lines(ps, .Some("p-aaaa1111"), .None)
+    assert empty[1] == "Desincronizado: git global = (vacio)"
+}
+
+test "usage_text lists every command and the version" {
+    let usage = usage_text()
+    assert APP_VERSION == "2.0.0"
+    assert usage.contains("git-profile-switcher 2.0.0 (Blood)")
+    for cmd in ["list", "status", "preview", "use", "import", "undo", "export-backup", "import-backup", "version", "help"] {
+        assert usage.contains(cmd)
+    }
+}

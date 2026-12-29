@@ -1,0 +1,330 @@
+namespace gitprofileswitcher
+
+priv fn undo_profile(ssh_key: Option<str>, gh: Option<str>) -> Profile {
+    Profile {
+        id: "p-new",
+        name: "Trabajo",
+        user_name: "octocat",
+        user_email: "octocat@example.com",
+        ssh_key_path: ssh_key.clone(),
+        gh_account: gh.clone(),
+        signing_key: .Some("KEY1"),
+        default_branch: .Some("main"),
+    }
+}
+
+test "capture_snapshot reads previous git keys, ssh text and active id" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-cap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ssh_path = t.join("ssh-config")?
+        std.sys.write_text(ssh_path, "Host example\n")?
+        let fake = FakeRunner {
+            default_ok: false,
+            rules: [
+                FakeRule { contains: "--get user.name", ok: true, stdout: "Old Name\n" },
+                FakeRule { contains: "--get user.email", ok: true, stdout: "old@example.com\n" },
+                FakeRule { contains: "--get commit.gpgsign", ok: true, stdout: "false\n" },
+                FakeRule { contains: "--get core.autocrlf", ok: true, stdout: "true\n" },
+            ],
+        }
+        let p = Profile {
+            id: "p-9",
+            name: "Trabajo",
+            user_name: "u",
+            user_email: "u@e.com",
+            signing_key: .Some("K"),
+            default_branch: .Some("dev"),
+            extra_config: [ConfigPair { key: "core.autocrlf", value: "input" }],
+        }
+        let snap = capture_snapshot(p, .Some("p-old"), ssh_path.clone()) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert snap.profile_id == "p-9"
+        assert snap.profile_name == "Trabajo"
+        assert snap.active_profile_id == .Some("p-old")
+        assert snap.timestamp > 0
+        assert snap.ssh_path == ssh_path
+        assert snap.ssh_text == .Some("Host example\n")
+        let keys: Vec<str> = ["user.name", "user.email", "user.signingkey", "commit.gpgsign", "init.defaultBranch", "core.autocrlf"]
+        assert snap.git_entries.len() == keys.len()
+        for i in 0..keys.len() {
+            assert snap.git_entries[i].key == keys[i]
+        }
+        assert snap.git_entries[0].value == .Some("Old Name")
+        assert snap.git_entries[1].value == .Some("old@example.com")
+        assert snap.git_entries[2].value.is_none()
+        assert snap.git_entries[3].value == .Some("false")
+        assert snap.git_entries[4].value.is_none()
+        assert snap.git_entries[5].value == .Some("true")
+        assert fake.calls.len() == 6
+        assert fake_call_args(fake, 0) == "config --global --get user.name"
+        assert fake_call_args(fake, 5) == "config --global --get core.autocrlf"
+    }
+}
+
+test "capture_snapshot omits untouched keys and missing ssh is None" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-cap2")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ssh_path = t.join("no-ssh-config")?
+        let fake = FakeRunner { default_ok: false, default_stderr: "not set" }
+        let p = Profile { id: "p-min", name: "Min", user_name: "u", user_email: "u@e.com" }
+        let snap = capture_snapshot(p, .None, ssh_path) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert snap.git_entries.len() == 2
+        assert snap.git_entries[0].key == "user.name" && snap.git_entries[0].value.is_none()
+        assert snap.git_entries[1].key == "user.email" && snap.git_entries[1].value.is_none()
+        assert snap.ssh_text.is_none()
+        assert snap.active_profile_id.is_none()
+        assert fake.calls.len() == 2
+    }
+}
+
+test "save and load undo snapshot round trip and corrupt is None" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-rt")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let missing = load_undo(cfg)
+        assert missing.is_none()
+
+        let snapshot = UndoSnapshot {
+            profile_id: "p-1",
+            profile_name: "Trabajo",
+            timestamp: 12345,
+            active_profile_id: .Some("p-0"),
+            git_entries: [
+                UndoEntry { key: "user.name", value: .Some("Old") },
+                UndoEntry { key: "user.email", value: .None },
+            ],
+            ssh_path: "/x/ssh/config",
+            ssh_text: .Some("Host github.com\n"),
+        }
+        assert save_snapshot(cfg, snapshot).is_ok()
+        let json = std.sys.Fs.read_text(undo_path(cfg))?
+        assert json.contains("\"profileName\"")
+        assert json.contains("\"gitEntries\"")
+        assert json.contains("\"sshText\"")
+        let loaded = load_undo(cfg)
+        assert loaded == .Some(snapshot)
+
+        std.sys.write_text(undo_path(cfg), "{ roto")?
+        let corrupt = load_undo(cfg)
+        assert corrupt.is_none()
+    }
+}
+
+test "undo restores git keys, unsets None, restores ssh and active id and clears undo" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let ssh_path = t.join("ssh-config")?
+        std.sys.write_text(ssh_path, "current ssh")?
+        let p1 = Profile { id: "p-1", name: "Uno", user_name: "u", user_email: "u@e.com" }
+        let p2 = Profile { id: "p-2", name: "Dos", user_name: "u2", user_email: "u2@e.com" }
+        assert save_profiles(cfg, [p1, p2], .Some("p-2")).is_ok()
+
+        let snapshot = UndoSnapshot {
+            profile_id: "p-2",
+            profile_name: "Dos",
+            timestamp: 1,
+            active_profile_id: .Some("p-1"),
+            git_entries: [
+                UndoEntry { key: "user.name", value: .Some("Old") },
+                UndoEntry { key: "user.email", value: .None },
+                UndoEntry { key: "core.autocrlf", value: .Some("true") },
+            ],
+            ssh_path: ssh_path.clone(),
+            ssh_text: .Some("old ssh text"),
+        }
+        assert save_snapshot(cfg, snapshot).is_ok()
+        let fake = FakeRunner {
+            rules: [FakeRule { contains: "--unset user.email", ok: false, stderr: "fatal: no such key" }],
+        }
+        let report = undo_with(cfg) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+
+        assert report.success
+        let expected: Vec<str> = ["git user.name", "git user.email", "git core.autocrlf", "ssh github.com", "perfil activo"]
+        assert report.steps.len() == expected.len()
+        for i in 0..expected.len() {
+            assert report.steps[i].name == expected[i]
+            assert report.steps[i].status == StepStatus.Ok
+        }
+        assert report.steps[0].message == "Old"
+        assert report.steps[1].message == "(valor eliminado)"
+        assert report.steps[2].message == "true"
+        assert report.steps[3].message == "Archivo SSH restaurado."
+        assert report.steps[4].message == "p-1"
+
+        assert fake.calls.len() == 3
+        assert fake.calls[0].exe == "git"
+        assert fake_call_args(fake, 0) == "config --global user.name Old"
+        assert fake.calls[0].args.len() == 4
+        assert fake_call_args(fake, 1) == "config --global --unset user.email"
+        assert fake.calls[1].args.len() == 4
+        assert fake_call_args(fake, 2) == "config --global core.autocrlf true"
+
+        assert std.sys.Fs.read_text(ssh_path)? == "old ssh text"
+        let loaded = load_profiles(cfg)
+        assert loaded.error.is_none()
+        assert loaded.data.profiles.len() == 2
+        assert loaded.data.active_profile_id == .Some("p-1")
+        assert load_undo(cfg).is_none()
+        assert !std.sys.Fs.exists(undo_path(cfg))?
+    }
+}
+
+test "undo without previous ssh text leaves ssh file untouched and notes it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-nossh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let ssh_path = t.join("missing-ssh")?
+        let p1 = Profile { id: "p-1", name: "Uno", user_name: "u", user_email: "u@e.com" }
+        assert save_profiles(cfg, [p1], .Some("p-1")).is_ok()
+        let snapshot = UndoSnapshot {
+            profile_id: "p-1",
+            profile_name: "Uno",
+            timestamp: 1,
+            active_profile_id: .None,
+            git_entries: [UndoEntry { key: "user.email", value: .Some("a@b.c") }],
+            ssh_path: ssh_path.clone(),
+            ssh_text: .None,
+        }
+        assert save_snapshot(cfg, snapshot).is_ok()
+        let fake = FakeRunner {}
+        let report = undo_with(cfg) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+
+        assert report.success
+        assert report.steps.len() == 3
+        assert report.steps[1].name == "ssh github.com"
+        assert report.steps[1].status == StepStatus.Ok
+        assert report.steps[1].message.contains("No habia archivo SSH previo")
+        assert report.steps[2].name == "perfil activo"
+        assert report.steps[2].message == "(ninguno)"
+        assert !std.sys.Fs.exists(ssh_path)?
+        assert load_profiles(cfg).data.active_profile_id.is_none()
+        assert load_undo(cfg).is_none()
+    }
+}
+
+test "undo git failure reports error keeps undo file and restores the rest" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-gitfail")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let ssh_path = t.join("missing-ssh")?
+        let p1 = Profile { id: "p-1", name: "Uno", user_name: "u", user_email: "u@e.com" }
+        assert save_profiles(cfg, [p1], .Some("p-1")).is_ok()
+        let snapshot = UndoSnapshot {
+            profile_id: "p-1",
+            profile_name: "Uno",
+            timestamp: 1,
+            active_profile_id: .None,
+            git_entries: [UndoEntry { key: "user.name", value: .Some("Old") }],
+            ssh_path: ssh_path,
+            ssh_text: .None,
+        }
+        assert save_snapshot(cfg, snapshot).is_ok()
+        let fake = FakeRunner { rules: [FakeRule { contains: "user.name", ok: false, stderr: "boom" }] }
+        let report = undo_with(cfg) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+
+        assert !report.success
+        assert report.steps.len() == 3
+        assert report.steps[0].name == "git user.name"
+        assert report.steps[0].status == StepStatus.Error
+        assert report.steps[0].message == "git fallo: boom"
+        assert report.steps[1].status == StepStatus.Ok
+        assert report.steps[2].status == StepStatus.Ok
+        assert load_profiles(cfg).data.active_profile_id.is_none()
+        assert load_undo(cfg).is_some()
+    }
+}
+
+test "undo with no undo file reports spanish error and runs nothing" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-none")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let fake = FakeRunner {}
+        let report = undo_with(cfg) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert !report.success
+        assert report.steps.len() == 1
+        assert report.steps[0].name == "Deshacer"
+        assert report.steps[0].status == StepStatus.Error
+        assert report.steps[0].message == "No hay cambios para deshacer."
+        assert fake.calls.len() == 0
+    }
+}
+
+test "apply_profile_with saves undo snapshot on success even with gh warning" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-apply")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let ssh_path = t.join("ssh-config")?
+        std.sys.write_text(ssh_path, "previous ssh")?
+        let fake = FakeRunner {
+            rules: [
+                FakeRule { contains: "--get user.name", ok: true, stdout: "Old Name\n" },
+                FakeRule { contains: "--get user.email", ok: true, stdout: "octocat@example.com\n" },
+                FakeRule { contains: "--get user.signingkey", ok: false, stderr: "missing" },
+                FakeRule { contains: "--get commit.gpgsign", ok: false, stderr: "missing" },
+                FakeRule { contains: "--get init.defaultBranch", ok: false, stderr: "missing" },
+            ],
+        }
+        let p = undo_profile(.Some("~/.ssh/work"), .Some("octocat"))
+        let opts = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .None }
+        let report = apply_profile_with(cfg, p, .Some("p-old"), opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+
+        assert report.success
+        assert report.steps.len() == 8
+        assert report.steps[6].name == "ssh github.com" && report.steps[6].status == StepStatus.Ok
+        assert report.steps[7].name == "gh auth switch" && report.steps[7].status == StepStatus.Warning
+
+        let maybe = load_undo(cfg)
+        assert maybe.is_some()
+        let snap = maybe ?? UndoSnapshot {}
+        assert snap.profile_id == "p-new"
+        assert snap.profile_name == "Trabajo"
+        assert snap.active_profile_id == .Some("p-old")
+        assert snap.ssh_path == ssh_path
+        assert snap.ssh_text == .Some("previous ssh")
+        let keys: Vec<str> = ["user.name", "user.email", "user.signingkey", "commit.gpgsign", "init.defaultBranch"]
+        assert snap.git_entries.len() == keys.len()
+        for i in 0..keys.len() {
+            assert snap.git_entries[i].key == keys[i]
+        }
+        assert snap.git_entries[0].value == .Some("Old Name")
+        assert snap.git_entries[1].value == .Some("octocat@example.com")
+        assert snap.git_entries[2].value.is_none()
+        assert snap.git_entries[3].value.is_none()
+        assert snap.git_entries[4].value.is_none()
+        assert std.sys.Fs.read_text(ssh_path)?.contains("IdentityFile ~/.ssh/work")
+    }
+}
+
+test "failed apply_profile_with leaves previous undo untouched or absent" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-undo-apply-fail")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let ssh_path = t.join("ssh-config")?
+        let p = Profile { id: "p-fail", name: "Trabajo", user_name: "octocat", user_email: "octocat@example.com" }
+
+        let fake1 = FakeRunner { rules: [FakeRule { contains: "user.name", ok: false, stderr: "boom" }] }
+        let opts1 = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .None }
+        let r1 = apply_profile_with(cfg, p.clone(), .Some("p-old"), opts1) { exe, args, timeout => fake_answer(mut fake1, exe, args, timeout) }
+        assert !r1.success
+        assert load_undo(cfg).is_none()
+        assert !std.sys.Fs.exists(undo_path(cfg))?
+
+        let prior = UndoSnapshot { profile_id: "p-prior", profile_name: "Anterior", timestamp: 5 }
+        assert save_snapshot(cfg, prior).is_ok()
+        let fake2 = FakeRunner { rules: [FakeRule { contains: "user.name", ok: false, stderr: "boom" }] }
+        let opts2 = ApplyOptions { ssh_config_path: ssh_path, gh_path: .None }
+        let r2 = apply_profile_with(cfg, p, .Some("p-old"), opts2) { exe, args, timeout => fake_answer(mut fake2, exe, args, timeout) }
+        assert !r2.success
+        let after = load_undo(cfg)
+        assert after == .Some(prior)
+    }
+}

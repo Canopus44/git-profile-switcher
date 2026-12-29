@@ -1,0 +1,112 @@
+namespace gitprofileswitcher
+
+test "export_backup writes store json atomically and read_backup round trips" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-backup")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let p = Profile {
+            id: "p-1",
+            name: "Trabajo",
+            user_name: "octocat",
+            user_email: "octocat@example.com",
+            ssh_key_path: .Some("C:\\keys\\work"),
+            gh_account: .Some("octocat"),
+            signing_key: .Some(" KEY "),
+            default_branch: .Some(" main "),
+            extra_config: [ConfigPair { key: "core.autocrlf", value: "input" }],
+        }
+        let active: Option<str> = .Some("p-1")
+        let exported = export_backup(cfg, [p.clone()], active)
+        assert exported.is_ok()
+        let path = backup_path(cfg)
+        assert std.sys.Fs.exists(path)?
+        let raw_json = std.sys.Fs.read_text(path)?
+        assert raw_json == serialize_store([p.clone()], active)
+        assert raw_json.contains("\"activeProfileId\"")
+        assert raw_json.contains("\"extraConfig\"")
+
+        let entries = std.sys.Fs.list(cfg)?
+        assert entries.len() == 1
+        assert entries[0].name == "profiles.backup.json"
+
+        let res = read_backup(cfg)
+        assert res.error.is_none()
+        assert res.data.active_profile_id == active
+        assert res.data.profiles.len() == 1
+        let got = res.data.profiles[0]
+        assert got.name == "Trabajo"
+        assert got.user_name == "octocat"
+        assert got.user_email == "octocat@example.com"
+        assert got.ssh_key_path == .Some("C:\\keys\\work")
+        assert got.gh_account == .Some("octocat")
+        assert got.signing_key == .Some("KEY")
+        assert got.default_branch == .Some("main")
+        assert got.extra_config.len() == 1 && got.extra_config[0].key == "core.autocrlf"
+    }
+}
+
+test "read_backup missing file reports spanish error and creates nothing" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-backup-missing")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let res = read_backup(cfg)
+        assert res.error.is_some()
+        let err = res.error ?? ""
+        assert err.contains("profiles.backup.json")
+        assert res.data.profiles.len() == 0
+        assert res.data.active_profile_id.is_none()
+        assert !std.sys.Fs.exists(backup_path(cfg))?
+    }
+}
+
+test "read_backup corrupt json reports error and leaves file untouched" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-backup-corrupt")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        std.sys.Fs.make_dir_all(cfg)?
+        let path = backup_path(cfg)
+        std.sys.write_text(path, "{ roto")?
+        let res = read_backup(cfg)
+        assert res.error.is_some()
+        let err = res.error ?? ""
+        assert err.contains("profiles.backup.json")
+        assert res.data.profiles.len() == 0
+        assert std.sys.Fs.read_text(path)? == "{ roto"
+    }
+}
+
+test "backup import merges with existing profiles keeping existing wins" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-backup-merge")?
+        defer std.test.TempDir.close_quiet(move t)
+        let cfg = t.join("cfg")?
+        let backup_profile = Profile { id: "p-b", name: "Respaldo", user_name: "back", user_email: "back@x.com" }
+        let dup_profile = Profile { id: "p-d", name: "Respaldo Dup", user_name: "dup", user_email: "dup@x.com" }
+        let active: Option<str> = .Some("p-b")
+        assert export_backup(cfg, [backup_profile, dup_profile], active).is_ok()
+        let res = read_backup(cfg)
+        assert res.error.is_none()
+
+        let existing = Profile { id: "p-mine", name: "Mio", user_name: "mio", user_email: "DUP@x.com" }
+        let merged = merge_profiles([existing], res.data.profiles)
+        assert merged.len() == 2
+        let saw_mine = false
+        let saw_back = false
+        for p in merged {
+            if p.id == "p-mine" {
+                saw_mine = true
+                assert p.name == "Mio" && p.user_email == "DUP@x.com"
+            } else if p.user_email == "back@x.com" {
+                saw_back = true
+                assert p.name == "Respaldo"
+                assert p.id == "p-b"
+            } else {
+                assert false
+            }
+        }
+        assert saw_mine && saw_back
+    }
+}

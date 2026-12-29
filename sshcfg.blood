@@ -1,0 +1,205 @@
+namespace gitprofileswitcher
+
+pub const BEGIN_MARKER: str = "# >>> git-profile-switch (managed, do not edit) >>>"
+pub const END_MARKER: str = "# <<< git-profile-switch <<<"
+
+priv const MANUAL_HOST_ERROR: str = "El archivo SSH ya define 'Host github.com' fuera del bloque administrado. Ajustalo manualmente y volve a intentar."
+priv const EMPTY_KEY_ERROR: str = "La ruta de la llave SSH esta vacia."
+priv const DAMAGED_BLOCK_ERROR: str = "El bloque administrado esta incompleto o danado en el archivo SSH."
+
+/// Pure result of rewriting SSH config text.
+pub struct SshTextUpdate {
+    pub ok: bool
+    pub changed: bool
+    pub text: str
+    pub error: Option<str>
+}
+
+/// Result of applying the managed block to a file.
+pub struct SshApplyResult {
+    pub ok: bool
+    pub changed: bool
+    pub error: Option<str>
+}
+
+/// Pure rewrite: replace the managed block (or append it) with IdentityFile = identity_file.
+pub fn update_text(text: str, identity_file: str) -> SshTextUpdate {
+    let key = identity_file.trim()
+    if key.is_empty() {
+        return fail_text(EMPTY_KEY_ERROR)
+    }
+    let nl = detect_newline(text)
+    let block = block_text(key, nl)
+    let begin = find_opt(text, BEGIN_MARKER)
+    let end = find_opt(text, END_MARKER)
+    let block_start: u64 = 0
+    let block_end: u64 = 0
+    let has_block = false
+    if begin is .Some(b) {
+        if end is .Some(e) && e >= b {
+            block_start = line_start(text, b)
+            block_end = line_end(text, e + END_MARKER.len())
+            has_block = true
+            let outside = std.text.concat(text[..block_start], text[block_end..])
+            if has_manual_host(outside) {
+                return fail_text(MANUAL_HOST_ERROR)
+            }
+        } else {
+            return fail_text(DAMAGED_BLOCK_ERROR)
+        }
+    } else if end.is_some() {
+        return fail_text(DAMAGED_BLOCK_ERROR)
+    } else if has_manual_host(text) {
+        return fail_text(MANUAL_HOST_ERROR)
+    }
+    let updated = if has_block {
+        let head = std.text.concat(text[..block_start], block)
+        let with_nl = std.text.concat(head, nl)
+        std.text.concat(with_nl, text[block_end..])
+    } else {
+        append_block(text, block, nl)
+    }
+    if updated == text {
+        SshTextUpdate { ok: true, changed: false, text: updated, error: .None }
+    } else {
+        SshTextUpdate { ok: true, changed: true, text: updated, error: .None }
+    }
+}
+
+/// Apply the managed block to `<config_path>`, writing UTF-8 (no BOM) only when the text changes.
+pub fn apply_ssh_file(config_path: str, identity_file: str) -> SshApplyResult needs { std.sys.Fs } {
+    if identity_file.trim().is_empty() {
+        return SshApplyResult { ok: false, changed: false, error: .Some(EMPTY_KEY_ERROR) }
+    }
+    let exists = match exists_result(config_path) {
+        .Ok(v) => v,
+        .Err(m) => return SshApplyResult { ok: false, changed: false, error: .Some("No se pudo leer ${config_path}: ${m}.") },
+    }
+    let text = if exists {
+        match read_text_result(config_path) {
+            .Ok(t) => t,
+            .Err(m) => return SshApplyResult { ok: false, changed: false, error: .Some("No se pudo leer ${config_path}: ${m}.") },
+        }
+    } else {
+        ""
+    }
+    let upd = update_text(text, identity_file)
+    if !upd.ok {
+        return SshApplyResult { ok: false, changed: false, error: upd.error }
+    }
+    if !upd.changed {
+        return SshApplyResult { ok: true, changed: false, error: .None }
+    }
+    write_ssh_text(config_path, upd.text)
+}
+
+/// Write raw SSH config text (UTF-8 no BOM), creating the parent directory when missing.
+pub fn write_ssh_text(config_path: str, text: str) -> SshApplyResult needs { std.sys.Fs } {
+    let dir = parent_dir(config_path)
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => return SshApplyResult { ok: false, changed: false, error: .Some("No se pudo escribir ${config_path}: ${e}") },
+        }
+    }
+    std.sys.write_text(config_path, text) catch {
+        e => return SshApplyResult { ok: false, changed: false, error: .Some("No se pudo escribir ${config_path}: ${e}") },
+    }
+    SshApplyResult { ok: true, changed: true, error: .None }
+}
+
+/// Raw SSH config text for undo snapshots; None when missing or unreadable.
+pub fn read_ssh_raw(config_path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = match exists_result(config_path) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !exists {
+        return .None
+    }
+    match read_text_result(config_path) {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+}
+
+/// Parent directory of a path with either separator; "" when there is none, roots keep their slash.
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        let c = path.byte(i - 1)
+        if c == '/' || c == '\\' {
+            let end = i - 1
+            if end == 0 {
+                return path[..1].clone()
+            }
+            if end == 2 && path.byte(1) == ':' {
+                return path[..i].clone()
+            }
+            return path[..end].clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+priv fn fail_text(message: str) -> SshTextUpdate {
+    SshTextUpdate { ok: false, changed: false, text: "", error: .Some(message.clone()) }
+}
+
+priv fn detect_newline(text: str) -> str {
+    if text.contains("\r\n") {
+        return "\r\n"
+    }
+    if text.contains("\n") {
+        return "\n"
+    }
+    if std.os.target() is .Windows { "\r\n" } else { "\n" }
+}
+
+priv fn block_text(key: str, nl: str) -> str {
+    let parts: Vec<str> = [
+        BEGIN_MARKER,
+        "Host github.com",
+        "    HostName github.com",
+        "    User git",
+        "    IdentitiesOnly yes",
+        "    IdentityFile ${key}",
+        END_MARKER,
+    ]
+    std.text.join(parts, nl)
+}
+
+priv fn line_start(text: str, index: u64) -> u64 {
+    let start = index
+    while start > 0 && text.byte(start - 1) != '\n' {
+        start -= 1
+    }
+    start
+}
+
+priv fn line_end(text: str, index: u64) -> u64 {
+    let end = index
+    while end < text.len() && text.byte(end) != '\n' {
+        end += 1
+    }
+    if end < text.len() { end + 1 } else { end }
+}
+
+priv fn has_manual_host(text: str) -> bool {
+    for line in text.lines() {
+        if std.text.eq_ignore_ascii_case(line.trim(), "Host github.com") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn append_block(text: str, block: str, nl: str) -> str {
+    if text.is_empty() {
+        return std.text.concat(block, nl)
+    }
+    let sep = if text.ends_with(nl) { nl } else { std.text.concat(nl, nl) }
+    let head = std.text.concat(text, sep)
+    let with_block = std.text.concat(head, block)
+    std.text.concat(with_block, nl)
+}

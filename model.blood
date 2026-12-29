@@ -1,0 +1,238 @@
+namespace gitprofileswitcher
+
+/// One extra git config key/value pair of a profile.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ConfigPair {
+    pub key: str
+    pub value: str
+}
+
+/// A saved git profile. JSON keys are camelCase so existing profiles.json files load unchanged.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Profile {
+    pub id: str = ""
+    pub name: str = ""
+    pub user_name: str = ""
+    pub user_email: str = ""
+    pub ssh_key_path: Option<str> = .None
+    pub gh_account: Option<str> = .None
+    pub signing_key: Option<str> = .None
+    pub default_branch: Option<str> = .None
+    pub extra_config: Vec<ConfigPair> = []
+}
+
+/// The on-disk profiles.json / undo / backup document shape.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ProfilesFile {
+    pub active_profile_id: Option<str> = .None
+    pub profiles: Vec<Profile> = []
+}
+
+priv const EXTRA_CONFIG_ERROR: str = "Config extra: usa 'clave = valor' por linea."
+priv const SIGNING_KEY_ERROR: str = "La clave de firma (signingKey) no puede estar vacia."
+priv const DEFAULT_BRANCH_ERROR: str = "La rama por defecto (defaultBranch) no puede estar vacia."
+
+/// A fresh unique profile id: two random words (one mixed with the monotonic clock).
+pub fn new_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let hi = random_u64()
+    let lo = random_u64() ^ std.sys.Clock.now()
+    let b = std.text.Builder.with_capacity(34)
+    b.push_str("p-")
+    b.push_hex(hi, 16, .Lower)
+    b.push_hex(lo, 16, .Lower)
+    b.finish()
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return 0 }
+    let v: u64 = 0
+    for i in 0..8 {
+        v = (v << 8) | bytes[i].to_u64()
+    }
+    v
+}
+
+/// Spanish validation errors, in display order; empty means the profile can be applied.
+pub fn validate(profile: Profile) -> Vec<str> {
+    let errors: Vec<str> = []
+    if profile.name.trim().is_empty() {
+        errors.push("El nombre es obligatorio.")
+    }
+    if profile.user_name.trim().is_empty() {
+        errors.push("git user.name es obligatorio.")
+    }
+    let email = profile.user_email.trim()
+    if email.is_empty() {
+        errors.push("git user.email es obligatorio.")
+    } else if !email.contains("@") {
+        errors.push("git user.email debe contener '@'.")
+    }
+    if profile.signing_key is .Some(k) && k.trim().is_empty() {
+        errors.push(SIGNING_KEY_ERROR.clone())
+    }
+    if profile.default_branch is .Some(b) && b.trim().is_empty() {
+        errors.push(DEFAULT_BRANCH_ERROR.clone())
+    }
+    for pair in profile.extra_config {
+        if !valid_extra_key(pair.key) || pair.value.trim().is_empty() {
+            errors.push(EXTRA_CONFIG_ERROR.clone())
+            break
+        }
+    }
+    errors
+}
+
+/// A git config key for extra config: non-empty, only [A-Za-z0-9._-].
+pub fn valid_extra_key(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Copy with signingKey/defaultBranch trimmed; blank optionals become None.
+pub fn normalize(move profile: Profile) -> Profile {
+    let sk = trimmed_opt(profile.signing_key)
+    let db = trimmed_opt(profile.default_branch)
+    Profile { signing_key: sk, default_branch: db, ..profile }
+}
+
+priv fn trimmed_opt(v: Option<str>) -> Option<str> {
+    if v is .Some(s) {
+        let t = s.trim()
+        if t.is_empty() { .None } else { .Some(t) }
+    } else {
+        .None
+    }
+}
+
+/// Avatar initials: "?" for no words, one letter for one word, two letters otherwise.
+pub fn initials(name: str) -> str {
+    let words = std.text.split_whitespace(name)
+    if words.len() == 0 {
+        return "?"
+    }
+    let first = first_char_upper(words[0])
+    if words.len() == 1 {
+        return first
+    }
+    let second = first_char_upper(words[1])
+    std.text.concat(first, second)
+}
+
+priv fn first_char_upper(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let d = std.text.decode_char(s, 0)
+    std.text.upper(s[..d.len])
+}
+
+/// Whole string with only its first character uppercased (used for derived profile names).
+priv fn first_upper(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let d = std.text.decode_char(s, 0)
+    let head = std.text.upper(s[..d.len])
+    std.text.concat(head, s[d.len..])
+}
+
+/// Indices of profiles matching `query` case-insensitively in name, userName or userEmail.
+pub fn filter_profiles(profiles: [Profile], query: str) -> Vec<u64> {
+    let q = query.trim()
+    let out: Vec<u64> = []
+    for i in 0..profiles.len() {
+        if q.is_empty() {
+            out.push(i)
+            continue
+        }
+        let p = profiles[i]
+        if contains_fold(p.name, q) || contains_fold(p.user_name, q) || contains_fold(p.user_email, q) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Copy of `profile` with a fresh id and a "(copia)" name not present in `existing`.
+pub fn duplicate(move profile: Profile, existing: [Profile]) -> Profile needs { std.sys.Clock, std.sys.Random } {
+    let name = "${profile.name} (copia)"
+    let n: u64 = 2
+    while name_taken(existing, name) {
+        name = "${profile.name} (copia $n)"
+        n += 1
+    }
+    Profile { id: new_id(), name, ..profile }
+}
+
+priv fn name_taken(existing: [Profile], name: str) -> bool {
+    for p in existing {
+        if std.text.eq_ignore_ascii_case(p.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse "key = value" lines; a line without '=' yields an invalid pair (empty value) for validate().
+pub fn parse_extra_config(text: str) -> Vec<ConfigPair> {
+    let out: Vec<ConfigPair> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        let eq = find_opt(line, "=")
+        if eq is .Some(at) {
+            out.push(ConfigPair { key: line[..at].trim(), value: line[at + 1..].trim() })
+        } else {
+            out.push(ConfigPair { key: line.clone(), value: "" })
+        }
+    }
+    out
+}
+
+/// "key = value" lines joined with '\n' (no trailing newline).
+pub fn format_extra_config(pairs: [ConfigPair]) -> str {
+    let lines: Vec<str> = []
+    for p in pairs {
+        lines.push("${p.key} = ${p.value}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Index of the profile whose id equals `id`, or None.
+pub fn find_profile_index(profiles: [Profile], id: str) -> Option<u64> {
+    for i in 0..profiles.len() {
+        if profiles[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn contains_fold(haystack: str, needle: str) -> bool {
+    let found = std.text.find_fold_from(haystack, needle, 0) catch { std.NotFound { .. } => std.u64.MAX }
+    found != std.u64.MAX
+}
+
+/// First byte index of `needle`, or None.
+priv fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(haystack, needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+}

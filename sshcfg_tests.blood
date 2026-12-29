@@ -1,0 +1,199 @@
+namespace gitprofileswitcher
+
+priv fn ssh_test_newline() -> str {
+    if std.os.target() is .Windows { "\r\n" } else { "\n" }
+}
+
+priv fn block_text_for_test(key: str, nl: str) -> str {
+    "${BEGIN_MARKER}${nl}Host github.com${nl}    HostName github.com${nl}    User git${nl}    IdentitiesOnly yes${nl}    IdentityFile ${key}${nl}${END_MARKER}${nl}"
+}
+
+test "update_text appends block to empty text with host newline" {
+    let nl = ssh_test_newline()
+    let r = update_text("", "  ~/.ssh/work  ")
+    assert r.ok
+    assert r.changed
+    assert r.error.is_none()
+    assert r.text == block_text_for_test("~/.ssh/work", nl)
+}
+
+test "update_text replaces only the managed block and keeps lf" {
+    let original = "Host bitbucket.org\n    IdentityFile ~/.ssh/bitbucket\n\n${BEGIN_MARKER}\nHost github.com\n    IdentityFile ~/.ssh/old\n${END_MARKER}\n\nHost gitlab.com\n    User git\n"
+    let r = update_text(original, "~/.ssh/new")
+    assert r.ok && r.changed
+    assert !r.text.contains("~/.ssh/old")
+    assert r.text.contains("IdentityFile ~/.ssh/new")
+    assert r.text.contains("Host bitbucket.org")
+    assert r.text.contains("Host gitlab.com")
+    assert std.text.count(r.text, BEGIN_MARKER) == 1
+    assert std.text.count(r.text, END_MARKER) == 1
+    assert !r.text.contains("\r\n")
+}
+
+test "update_text preserves crlf and unrelated content" {
+    let original = "Host gitlab.com\r\n    User git\r\n"
+    let r = update_text(original, "C:\\keys\\work")
+    assert r.ok && r.changed
+    assert r.text.starts_with(original)
+    assert !r.text.replace("\r\n", "").contains("\n")
+    assert r.text.contains("IdentityFile C:\\keys\\work")
+}
+
+test "update_text appends after text without trailing newline" {
+    let original = "Host gitlab.com\n    User git"
+    let r = update_text(original, "~/.ssh/w")
+    assert r.ok && r.changed
+    let expected = "${original}\n\n${block_text_for_test("~/.ssh/w", "\n")}"
+    assert r.text == expected
+}
+
+test "update_text twice with same key reports unchanged" {
+    let first = update_text("", "~/.ssh/work")
+    let second = update_text(first.text, "~/.ssh/work")
+    assert first.ok && first.changed
+    assert second.ok && !second.changed
+    assert second.error.is_none()
+    assert second.text == first.text
+}
+
+test "update_text rejects blank identity key" {
+    let r = update_text("anything", "   ")
+    assert !r.ok && !r.changed
+    assert r.error == .Some("La ruta de la llave SSH esta vacia.")
+}
+
+test "update_text rejects manual host outside the managed block" {
+    let r = update_text("Host github.com\n    User git\n", "~/.ssh/work")
+    assert !r.ok && !r.changed
+    assert r.error == .Some("El archivo SSH ya define 'Host github.com' fuera del bloque administrado. Ajustalo manualmente y volve a intentar.")
+
+    let mixed = "  host GITHUB.COM  \n"
+    let r2 = update_text(mixed, "~/.ssh/work")
+    assert !r2.ok
+
+    let with_block = "Host github.com\n    User git\n${BEGIN_MARKER}\nHost github.com\n    IdentityFile ~/.ssh/old\n${END_MARKER}\n"
+    let r3 = update_text(with_block, "~/.ssh/work")
+    assert !r3.ok
+    assert (r3.error ?? "").contains("Host github.com")
+}
+
+test "update_text rejects damaged or reversed managed block" {
+    let begin_only = "${BEGIN_MARKER}\nHost github.com\n"
+    let end_only = "x\n${END_MARKER}\n"
+    let reversed = "${END_MARKER}\n${BEGIN_MARKER}\n"
+    let expected = "El bloque administrado esta incompleto o danado en el archivo SSH."
+    assert update_text(begin_only, "~/.ssh/k").error == .Some(expected.clone())
+    assert update_text(end_only, "~/.ssh/k").error == .Some(expected.clone())
+    assert update_text(reversed, "~/.ssh/k").error == .Some(expected.clone())
+    assert !update_text(begin_only, "~/.ssh/k").ok
+    assert !update_text(end_only, "~/.ssh/k").ok
+    assert !update_text(reversed, "~/.ssh/k").ok
+}
+
+test "apply_ssh_file creates missing directory and file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-ssh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let config_path = t.join("nested/ssh/config")?
+        let r = apply_ssh_file(config_path, "/home/me/.ssh/id_work")
+        assert r.ok && r.changed && r.error.is_none()
+        let content = std.sys.Fs.read_text(config_path)?
+        assert content.contains(BEGIN_MARKER)
+        assert content.contains("    IdentityFile /home/me/.ssh/id_work")
+        assert content.contains(END_MARKER)
+        let raw = std.sys.Fs.read(config_path)?
+        assert raw.len() > 3
+        assert !(raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+    }
+}
+
+test "apply_ssh_file replaces only the managed block" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-ssh-replace")?
+        defer std.test.TempDir.close_quiet(move t)
+        let config_path = t.join("config")?
+        let original = "Host bitbucket.org\n    IdentityFile ~/.ssh/bitbucket\n\n${BEGIN_MARKER}\nHost github.com\n    IdentityFile ~/.ssh/old\n${END_MARKER}\n\nHost gitlab.com\n    User git\n"
+        std.sys.write_text(config_path, original)?
+        let r = apply_ssh_file(config_path, "~/.ssh/new")
+        assert r.ok && r.changed
+        let content = std.sys.Fs.read_text(config_path)?
+        assert !content.contains("~/.ssh/old")
+        assert content.contains("IdentityFile ~/.ssh/new")
+        assert content.contains("Host bitbucket.org")
+        assert content.contains("Host gitlab.com")
+        assert std.text.count(content, BEGIN_MARKER) == 1
+        assert std.text.count(content, END_MARKER) == 1
+    }
+}
+
+test "apply_ssh_file preserves crlf in existing file" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-ssh-crlf")?
+        defer std.test.TempDir.close_quiet(move t)
+        let config_path = t.join("config")?
+        let original = "Host gitlab.com\r\n    User git\r\n"
+        std.sys.write_text(config_path, original)?
+        let r = apply_ssh_file(config_path, "C:\\keys\\work")
+        assert r.ok && r.changed
+        let content = std.sys.Fs.read_text(config_path)?
+        assert content.starts_with(original)
+        assert !content.replace("\r\n", "").contains("\n")
+    }
+}
+
+test "apply_ssh_file same key twice reports no change" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-ssh-twice")?
+        defer std.test.TempDir.close_quiet(move t)
+        let config_path = t.join("config")?
+        let first = apply_ssh_file(config_path, "~/.ssh/work")
+        let after_first = std.sys.Fs.read_text(config_path)?
+        let second = apply_ssh_file(config_path, "~/.ssh/work")
+        assert first.ok && first.changed
+        assert second.ok && !second.changed && second.error.is_none()
+        assert std.sys.Fs.read_text(config_path)? == after_first
+    }
+}
+
+test "apply_ssh_file manual host outside markers aborts without writing" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-ssh-manual")?
+        defer std.test.TempDir.close_quiet(move t)
+        let config_path = t.join("config")?
+        let original = "Host github.com\n    User git\n"
+        std.sys.write_text(config_path, original)?
+        let r = apply_ssh_file(config_path, "~/.ssh/work")
+        assert !r.ok && !r.changed
+        assert r.error.is_some()
+        let err = r.error ?? ""
+        assert err.contains("Host github.com")
+        assert std.sys.Fs.read_text(config_path)? == original
+    }
+}
+
+test "apply_ssh_file blank key writes nothing" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-ssh-blank")?
+        defer std.test.TempDir.close_quiet(move t)
+        let config_path = t.join("config")?
+        let r = apply_ssh_file(config_path, "  ")
+        assert !r.ok && !r.changed
+        assert r.error == .Some("La ruta de la llave SSH esta vacia.")
+        assert !std.sys.Fs.exists(config_path)?
+    }
+}
+
+test "apply_ssh_file unreadable file reports error with path" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-ssh-badutf8")?
+        defer std.test.TempDir.close_quiet(move t)
+        let config_path = t.join("config")?
+        let bad: Vec<u8> = [0xFF, 0xFE, 0x00]
+        std.sys.Fs.write(config_path, bad)?
+        let r = apply_ssh_file(config_path, "~/.ssh/work")
+        assert !r.ok && !r.changed
+        let err = r.error ?? ""
+        assert err.contains(config_path)
+        assert err.contains("No se pudo leer")
+    }
+}

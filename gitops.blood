@@ -1,0 +1,368 @@
+namespace gitprofileswitcher
+
+pub const GIT_TIMEOUT_NS: u64 = 15_000_000_000
+pub const GH_TIMEOUT_NS: u64 = 30_000_000_000
+priv const GH_FALLBACK_WIN: str = "C:\\Program Files\\GitHub CLI\\gh.exe"
+
+/// Result of one process invocation.
+pub struct ProcResult {
+    pub ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Trimmed stderr when non-empty, otherwise trimmed stdout.
+pub fn proc_message(r: ProcResult) -> str {
+    let err = r.stderr.trim()
+    if !err.is_empty() { err } else { r.stdout.trim() }
+}
+
+/// Live runner: one argv entry per value; timeout and launch errors become failed results.
+pub fn run_live(exe: str, args: Vec<str>, timeout_ns: u64) -> ProcResult needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => {
+            if e.kind is .TimedOut {
+                return ProcResult { ok: false, stdout: "", stderr: "Tiempo de espera agotado ejecutando '${exe}'." }
+            }
+            return ProcResult { ok: false, stdout: "", stderr: "No se pudo ejecutar '${exe}': ${e}" }
+        }
+    }
+    if out.timed_out {
+        return ProcResult { ok: false, stdout: out.stdout.clone(), stderr: "Tiempo de espera agotado ejecutando '${exe}'." }
+    }
+    let ok = match out.status {
+        .Code(code) => code == 0,
+        _ => false,
+    }
+    ProcResult { ok, stdout: out.stdout, stderr: out.stderr }
+}
+
+/// `git config --global --get <key>`; Some(trimmed stdout) on exit 0.
+pub fn git_get_global(run: (str, Vec<str>, u64) -> ProcResult, key: str) -> Option<str> {
+    let args: Vec<str> = ["config", "--global", "--get", key.clone()]
+    let r = run("git", args, GIT_TIMEOUT_NS)
+    if r.ok { .Some(r.stdout.trim()) } else { .None }
+}
+
+pub fn git_set_global(run: (str, Vec<str>, u64) -> ProcResult, key: str, value: str) -> ProcResult {
+    let args: Vec<str> = ["config", "--global", key.clone(), value.clone()]
+    run("git", args, GIT_TIMEOUT_NS)
+}
+
+pub fn git_unset_global(run: (str, Vec<str>, u64) -> ProcResult, key: str) -> ProcResult {
+    let args: Vec<str> = ["config", "--global", "--unset", key.clone()]
+    run("git", args, GIT_TIMEOUT_NS)
+}
+
+/// Current global git user.email (trimmed), or None when unset/unreadable.
+pub fn current_email_with(run: (str, Vec<str>, u64) -> ProcResult) -> Option<str> {
+    git_get_global(run, "user.email")
+}
+
+pub fn current_email() -> Option<str> needs { std.sys.Process } {
+    current_email_with { exe, args, t => run_live(exe, args, t) }
+}
+
+/// Current global git user.name (trimmed), or None when unset/unreadable.
+pub fn current_name_with(run: (str, Vec<str>, u64) -> ProcResult) -> Option<str> {
+    git_get_global(run, "user.name")
+}
+
+pub fn current_name() -> Option<str> needs { std.sys.Process } {
+    current_name_with { exe, args, t => run_live(exe, args, t) }
+}
+
+/// Some(current global email) when it differs (case-insensitive) from the active profile's email.
+pub fn drift_with(active: Profile, run: (str, Vec<str>, u64) -> ProcResult) -> Option<str> {
+    let current = git_get_global(run, "user.email")
+    if current is .Some(email) && !std.text.eq_ignore_ascii_case(email.trim(), active.user_email.trim()) {
+        return .Some(email.trim())
+    }
+    .None
+}
+
+pub fn drift(active: Profile) -> Option<str> needs { std.sys.Process } {
+    drift_with(active, { exe, args, t => run_live(exe, args, t) })
+}
+
+/// First `exe` found in the PATH-style list `path_var`.
+pub fn find_gh_on_path(path_var: str, exe: str) -> Option<str> needs { std.sys.Fs } {
+    let dirs = std.path.split_paths(path_var)
+    for raw in dirs {
+        let dir = raw.trim()
+        if dir.is_empty() {
+            continue
+        }
+        let candidate = std.path.join(dir, exe)
+        let found = match exists_result(candidate) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if found {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Locate gh: `gh.exe` on PATH, then `C:\Program Files\GitHub CLI\gh.exe` on Windows.
+pub fn find_gh() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let exe = if std.os.target() is .Windows { "gh.exe" } else { "gh" }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let on_path = find_gh_on_path(path_var, exe)
+    if on_path.is_some() {
+        return on_path
+    }
+    if std.os.target() is .Windows {
+        let found = match exists_result(GH_FALLBACK_WIN) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if found {
+            return .Some(GH_FALLBACK_WIN.clone())
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum StepStatus {
+    Ok
+    Warning
+    Error
+}
+
+pub struct StepResult {
+    pub name: str
+    pub status: StepStatus
+    pub message: str
+}
+
+pub struct ApplyReport {
+    pub steps: Vec<StepResult>
+    pub success: bool
+}
+
+pub struct ApplyOptions {
+    pub ssh_config_path: str
+    pub gh_path: Option<str>
+}
+
+/// True when no step is an Error.
+pub fn report_success(steps: [StepResult]) -> bool {
+    for s in steps {
+        if s.status is .Error {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ok_step(name: str, message: str) -> StepResult {
+    StepResult { name: name.clone(), status: .Ok, message: message.clone() }
+}
+
+priv fn git_fail_step(move steps: Vec<StepResult>, label: str, r: ProcResult) -> ApplyReport {
+    steps.push(StepResult { name: label.clone(), status: .Error, message: "git fallo: ${proc_message(r)}" })
+    ApplyReport { steps, success: false }
+}
+
+/// Apply a profile through `run`; the first Error aborts and returns the steps so far.
+pub fn apply_with(profile: Profile, opts: ApplyOptions, run: (str, Vec<str>, u64) -> ProcResult) -> ApplyReport needs { std.sys.Fs } {
+    let errors = validate(profile)
+    if errors.len() > 0 {
+        return ApplyReport {
+            steps: [StepResult { name: "Validacion", status: .Error, message: std.text.join(errors, " ") }],
+            success: false,
+        }
+    }
+    let steps: Vec<StepResult> = []
+
+    let r_name = git_set_global(run, "user.name", profile.user_name)
+    if !r_name.ok {
+        return git_fail_step(move steps, "git user.name", r_name)
+    }
+    steps.push(ok_step("git user.name", profile.user_name))
+
+    let r_email = git_set_global(run, "user.email", profile.user_email)
+    if !r_email.ok {
+        return git_fail_step(move steps, "git user.email", r_email)
+    }
+    steps.push(ok_step("git user.email", profile.user_email))
+
+    let readback = git_get_global(run, "user.email") ?? ""
+    if !std.text.eq_ignore_ascii_case(readback.trim(), profile.user_email.trim()) {
+        let shown = readback.trim()
+        let shown_text = if shown.is_empty() { "(vacio)" } else { shown }
+        steps.push(StepResult {
+            name: "verificacion user.email",
+            status: .Error,
+            message: "git global quedo en '${shown_text}' en lugar de '${profile.user_email}'.",
+        })
+        return ApplyReport { steps, success: false }
+    }
+    steps.push(ok_step("verificacion user.email", "Coincide con el perfil."))
+
+    if profile.signing_key is .Some(sk) {
+        let r_sk = git_set_global(run, "user.signingkey", sk)
+        if !r_sk.ok {
+            return git_fail_step(move steps, "git user.signingkey", r_sk)
+        }
+        steps.push(ok_step("git user.signingkey", sk))
+        let r_gpg = git_set_global(run, "commit.gpgsign", "true")
+        if !r_gpg.ok {
+            return git_fail_step(move steps, "git commit.gpgsign", r_gpg)
+        }
+        steps.push(ok_step("git commit.gpgsign", "true"))
+    }
+
+    if profile.default_branch is .Some(db) {
+        let r_db = git_set_global(run, "init.defaultBranch", db)
+        if !r_db.ok {
+            return git_fail_step(move steps, "git init.defaultBranch", r_db)
+        }
+        steps.push(ok_step("git init.defaultBranch", db))
+    }
+
+    for pair in profile.extra_config {
+        let r_pair = git_set_global(run, pair.key, pair.value)
+        if !r_pair.ok {
+            return git_fail_step(move steps, "git ${pair.key}", r_pair)
+        }
+        steps.push(ok_step("git ${pair.key}", pair.value))
+    }
+
+    if profile.ssh_key_path is .Some(key) && !key.trim().is_empty() {
+        let ssh = apply_ssh_file(opts.ssh_config_path, key)
+        if !ssh.ok {
+            steps.push(StepResult { name: "ssh github.com", status: .Error, message: ssh.error ?? "Error desconocido." })
+            return ApplyReport { steps, success: false }
+        }
+        steps.push(ok_step("ssh github.com", if ssh.changed { "Bloque actualizado." } else { "Sin cambios." }))
+    }
+
+    if profile.gh_account is .Some(acct) && !acct.trim().is_empty() {
+        if opts.gh_path is .Some(gh) && !gh.trim().is_empty() {
+            let args: Vec<str> = ["auth", "switch", "--user", acct.clone()]
+            let r_gh = run(gh, args, GH_TIMEOUT_NS)
+            if r_gh.ok {
+                steps.push(ok_step("gh auth switch", "Cuenta activa: ${acct}."))
+            } else {
+                steps.push(StepResult { name: "gh auth switch", status: .Warning, message: "gh fallo: ${proc_message(r_gh)}" })
+            }
+        } else {
+            steps.push(StepResult {
+                name: "gh auth switch",
+                status: .Warning,
+                message: "No se encontro el ejecutable gh; se omitio el cambio de cuenta.",
+            })
+        }
+    }
+
+    let success = report_success(steps)
+    ApplyReport { steps, success }
+}
+
+/// Apply through the live `git` process; does not touch profiles.json or undo.json.
+pub fn apply(profile: Profile, opts: ApplyOptions) -> ApplyReport needs { std.sys.Process, std.sys.Fs } {
+    apply_with(profile, opts, { exe, args, t => run_live(exe, args, t) })
+}
+
+@derive(Copy, Eq)
+pub enum PreviewKind {
+    Validation
+    Git
+    Ssh
+    Gh
+}
+
+pub struct PreviewItem {
+    pub title: str
+    pub detail: str
+    pub kind: PreviewKind
+}
+
+/// Display-only quoting of a value (`"` escaped as `\"`); never passed to a process.
+pub fn quote_display(value: str) -> str {
+    let escaped = value.replace("\"", "\\\"")
+    "\"${escaped}\""
+}
+
+/// Side-effect-free plan matching the apply steps in order (validation errors first and alone).
+pub fn preview(profile: Profile, ssh_config_path: str, gh_found: bool) -> Vec<PreviewItem> {
+    let items: Vec<PreviewItem> = []
+    let errors = validate(profile)
+    if errors.len() > 0 {
+        items.push(PreviewItem { title: "Validacion", detail: std.text.join(errors, " "), kind: .Validation })
+        return items
+    }
+    items.push(PreviewItem {
+        title: "git config --global user.name ${quote_display(profile.user_name)}",
+        detail: "Configura git user.name global.",
+        kind: .Git,
+    })
+    items.push(PreviewItem {
+        title: "git config --global user.email ${quote_display(profile.user_email)}",
+        detail: "Configura git user.email global.",
+        kind: .Git,
+    })
+    items.push(PreviewItem {
+        title: "git config --global --get user.email",
+        detail: "Verifica que git user.email global coincide con el perfil.",
+        kind: .Git,
+    })
+    if profile.signing_key is .Some(sk) {
+        items.push(PreviewItem {
+            title: "git config --global user.signingkey ${quote_display(sk)}",
+            detail: "Configura git user.signingkey global.",
+            kind: .Git,
+        })
+        items.push(PreviewItem {
+            title: "git config --global commit.gpgsign \"true\"",
+            detail: "Activa la firma de commits (commit.gpgsign).",
+            kind: .Git,
+        })
+    }
+    if profile.default_branch is .Some(db) {
+        items.push(PreviewItem {
+            title: "git config --global init.defaultBranch ${quote_display(db)}",
+            detail: "Configura git init.defaultBranch global.",
+            kind: .Git,
+        })
+    }
+    for pair in profile.extra_config {
+        items.push(PreviewItem {
+            title: "git config --global ${pair.key} ${quote_display(pair.value)}",
+            detail: "Configura ${pair.key} global.",
+            kind: .Git,
+        })
+    }
+    if profile.ssh_key_path is .Some(key) && !key.trim().is_empty() {
+        items.push(PreviewItem {
+            title: "Actualizar bloque gestionado en ${ssh_config_path} → IdentityFile ${key.trim()}",
+            detail: "Reemplaza o agrega el bloque administrado de github.com.",
+            kind: .Ssh,
+        })
+    }
+    if profile.gh_account is .Some(acct) && !acct.trim().is_empty() {
+        if gh_found {
+            items.push(PreviewItem {
+                title: "gh auth switch --user ${quote_display(acct)}",
+                detail: "Cuenta activa: ${acct}.",
+                kind: .Gh,
+            })
+        } else {
+            items.push(PreviewItem {
+                title: "gh auth switch",
+                detail: "No se encontro el ejecutable gh; se omitio el cambio de cuenta.",
+                kind: .Gh,
+            })
+        }
+    }
+    items
+}

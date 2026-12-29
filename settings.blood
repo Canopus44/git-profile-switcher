@@ -1,0 +1,59 @@
+namespace gitprofileswitcher
+
+/// User settings persisted in `<config>/settings.json` (camelCase JSON).
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AppSettings {
+    pub theme: str = "cream"
+    pub reduce_motion: bool = false
+    pub confirm_before_apply: bool = true
+    pub auto_import: bool = true
+    pub advanced_open: bool = false
+}
+
+pub fn settings_path(config_dir: str) -> str {
+    std.path.join(config_dir, "settings.json")
+}
+
+/// Lowercase/trim the theme; unknown values fall back to "cream" (the default look).
+pub fn normalize_settings(move settings: AppSettings) -> AppSettings {
+    let t = std.text.lower(settings.theme.trim())
+    let theme = if t == "tinta" { "tinta" } else { "cream" }
+    AppSettings { theme, ..settings }
+}
+
+/// Load settings; missing, unreadable or corrupt files fall back to defaults.
+pub fn load_settings(config_dir: str) -> AppSettings needs { std.sys.Fs } {
+    let path = settings_path(config_dir)
+    let exists = match try { std.sys.Fs.exists(path)? } {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !exists {
+        return AppSettings {}
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return AppSettings {},
+        std.Malformed { .. } => return AppSettings {},
+    }
+    if text.trim().is_empty() {
+        return AppSettings {}
+    }
+    let decoded = std.json.decode<AppSettings>(text) catch {
+        std.json.Bad { .. } => return AppSettings {},
+    }
+    normalize_settings(decoded)
+}
+
+/// Atomic save of the normalized settings.
+pub fn save_settings(config_dir: str, settings: AppSettings) -> Result<(), str> needs { std.sys.Fs } {
+    let normalized = normalize_settings(settings.clone())
+    let json = std.json.encode_pretty(normalized)
+    std.sys.Fs.make_dir_all(config_dir) catch {
+        e => return .Err("No se pudo crear la carpeta ${config_dir}: ${e}"),
+    }
+    std.sys.write_text(settings_path(config_dir), json) catch {
+        e => return .Err("No se pudo guardar settings.json: ${e}"),
+    }
+    .Ok(())
+}

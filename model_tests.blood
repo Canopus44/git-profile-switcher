@@ -1,0 +1,203 @@
+namespace gitprofileswitcher
+
+test "profile json roundtrip uses camelCase and keeps new fields" {
+    let p = Profile {
+        id: "p-1",
+        name: "Trabajo",
+        user_name: "octocat",
+        user_email: "octocat@example.com",
+        ssh_key_path: .Some("C:\\keys\\work"),
+        gh_account: .Some("octocat"),
+        signing_key: .Some("ABC123"),
+        default_branch: .Some("main"),
+        extra_config: [ConfigPair { key: "core.autocrlf", value: "input" }],
+    }
+    let pf = ProfilesFile { active_profile_id: .Some("p-1"), profiles: [p] }
+    let json = std.json.encode_pretty(pf)
+    assert json.contains("\"activeProfileId\"")
+    assert json.contains("\"userName\"")
+    assert json.contains("\"userEmail\"")
+    assert json.contains("\"sshKeyPath\"")
+    assert json.contains("\"ghAccount\"")
+    assert json.contains("\"signingKey\"")
+    assert json.contains("\"defaultBranch\"")
+    assert json.contains("\"extraConfig\"")
+    assert json.contains("\"key\"") && json.contains("\"value\"")
+    let back = std.json.decode<ProfilesFile>(json)?
+    assert back == pf
+}
+
+test "legacy json without new fields and with nulls loads defaults" {
+    let legacy = "{\"activeProfileId\": \"p-9\", \"profiles\": [{\"id\": \"p-9\", \"name\": \"Viejo\", \"userName\": \"u\", \"userEmail\": \"u@e.com\", \"sshKeyPath\": null, \"ghAccount\": null}]}"
+    let f = std.json.decode<ProfilesFile>(legacy)?
+    assert f.active_profile_id == .Some("p-9")
+    assert f.profiles.len() == 1
+    assert f.profiles[0].signing_key == .None
+    assert f.profiles[0].default_branch == .None
+    assert f.profiles[0].extra_config.len() == 0
+    assert f.profiles[0].ssh_key_path == .None
+    assert f.profiles[0].gh_account == .None
+}
+
+test "json decode ignores unknown fields and defaults missing collections" {
+    let text = "{\"activeProfileId\": null, \"profiles\": [{\"id\": \"a\", \"name\": \"N\", \"userName\": \"u\", \"userEmail\": \"e@x\", \"unknownField\": 123, \"sshKeyPath\": null}], \"future\": true}"
+    let f = std.json.decode<ProfilesFile>(text)?
+    assert f.profiles.len() == 1
+    assert f.profiles[0].name == "N"
+    let empty = std.json.decode<ProfilesFile>("{}")?
+    assert empty.profiles.len() == 0
+    assert empty.active_profile_id.is_none()
+}
+
+test "validation errors are Spanish and ordered" {
+    let errs = validate(Profile {})
+    assert errs.len() == 3
+    assert errs[0] == "El nombre es obligatorio."
+    assert errs[1] == "git user.name es obligatorio."
+    assert errs[2] == "git user.email es obligatorio."
+    let bad_email = validate(Profile { name: "A", user_name: "b", user_email: "nope" })
+    assert bad_email.len() == 1
+    assert bad_email[0] == "git user.email debe contener '@'."
+    let okp = validate(Profile { name: " A ", user_name: " u ", user_email: "e@x" })
+    assert okp.len() == 0
+}
+
+test "validation checks new optional fields and extra config" {
+    let errs = validate(Profile {
+        name: "A",
+        user_name: "u",
+        user_email: "e@x",
+        signing_key: .Some("   "),
+        default_branch: .Some(""),
+        extra_config: [ConfigPair { key: "bad key", value: "v" }],
+    })
+    assert errs.len() == 3
+    assert errs[0].contains("signingKey")
+    assert errs[1].contains("defaultBranch")
+    assert errs[2] == "Config extra: usa 'clave = valor' por linea."
+
+    let empty_value = validate(Profile {
+        name: "A",
+        user_name: "u",
+        user_email: "e@x",
+        extra_config: [ConfigPair { key: "core.editor", value: "  " }],
+    })
+    assert empty_value.len() == 1
+    assert empty_value[0] == "Config extra: usa 'clave = valor' por linea."
+
+    let empty_key = validate(Profile {
+        name: "A",
+        user_name: "u",
+        user_email: "e@x",
+        extra_config: [ConfigPair { key: "", value: "v" }],
+    })
+    assert empty_key.len() == 1
+
+    let good = validate(Profile {
+        name: "A",
+        user_name: "u",
+        user_email: "e@x",
+        signing_key: .Some("KEY"),
+        default_branch: .Some("main"),
+        extra_config: [ConfigPair { key: "core.autocrlf", value: "input" }],
+    })
+    assert good.len() == 0
+
+    assert valid_extra_key("core.autocrlf")
+    assert valid_extra_key("a_b-c.9")
+    assert !valid_extra_key("a b")
+    assert !valid_extra_key("")
+}
+
+test "normalize trims signing key and default branch only" {
+    let n = normalize(Profile {
+        name: "A",
+        signing_key: .Some("  KEY  "),
+        default_branch: .Some("   "),
+        ssh_key_path: .Some("  keep  "),
+    })
+    assert n.signing_key == .Some("KEY")
+    assert n.default_branch == .None
+    assert n.ssh_key_path == .Some("  keep  ")
+}
+
+test "extra config parse and format round trip" {
+    let pairs = parse_extra_config("core.autocrlf = input\n\n  core.editor=code --wait  \n# comment\nbroken\nurl = a=b\n")
+    assert pairs.len() == 5
+    assert pairs[0].key == "core.autocrlf" && pairs[0].value == "input"
+    assert pairs[1].key == "core.editor" && pairs[1].value == "code --wait"
+    assert pairs[2].key == "# comment" && pairs[2].value == ""
+    assert pairs[3].key == "broken" && pairs[3].value == ""
+    assert pairs[4].key == "url" && pairs[4].value == "a=b"
+
+    let two: Vec<ConfigPair> = [pairs[0].clone(), pairs[1].clone()]
+    let text = format_extra_config(two)
+    assert text == "core.autocrlf = input\ncore.editor = code --wait"
+    let back = parse_extra_config(text)
+    assert back.len() == 2
+    assert back[0] == pairs[0]
+    assert back[1] == pairs[1]
+    assert format_extra_config([]) == ""
+}
+
+test "initials handles empty, one and two words" {
+    assert initials("") == "?"
+    assert initials("   ") == "?"
+    assert initials("ana") == "A"
+    assert initials("Ana") == "A"
+    assert initials("ana maria") == "AM"
+    assert initials("  octo   cat  extra ") == "OC"
+    assert initials("7 dup") == "7D"
+}
+
+test "filter_profiles matches case-insensitively on name, user and email" {
+    let ps: Vec<Profile> = [
+        Profile { name: "Trabajo", user_name: "octocat", user_email: "octocat@empresa.com" },
+        Profile { name: "Personal", user_name: "octo", user_email: "octo@casa.com" },
+        Profile { name: "Otro", user_name: "x", user_email: "X@Y.COM" },
+    ]
+    let all = filter_profiles(ps, "")
+    assert all.len() == 3
+    let work = filter_profiles(ps, "TRAB")
+    assert work.len() == 1 && work[0] == 0
+    let casa = filter_profiles(ps, "casa")
+    assert casa.len() == 1 && casa[0] == 1
+    let octo = filter_profiles(ps, " OCTO ")
+    assert octo.len() == 2 && octo[0] == 0 && octo[1] == 1
+    assert filter_profiles(ps, "zzz").len() == 0
+}
+
+test "new_id and duplicate mint unique ids and copia names" {
+    provide { std.sys.Host } {
+        let a = new_id()
+        let b = new_id()
+        assert a != b
+        assert a.starts_with("p-")
+        assert a.len() == 34
+
+        let base = Profile {
+            id: a,
+            name: "Trabajo",
+            user_name: "u",
+            user_email: "e@x",
+            signing_key: .Some("K"),
+            extra_config: [ConfigPair { key: "k", value: "v" }],
+        }
+        let existing: Vec<Profile> = [base.clone()]
+        let d = duplicate(base.clone(), existing)
+        assert d.id != base.id
+        assert d.name == "Trabajo (copia)"
+        assert d.user_name == "u" && d.user_email == "e@x"
+        assert d.signing_key == .Some("K") && d.extra_config.len() == 1
+
+        let existing2: Vec<Profile> = [base.clone(), d.clone()]
+        let d2 = duplicate(base.clone(), existing2)
+        assert d2.name == "Trabajo (copia 2)"
+        assert d2.id != d.id && d2.id != base.id
+
+        let existing3: Vec<Profile> = [base.clone(), d.clone(), d2.clone()]
+        let d3 = duplicate(base.clone(), existing3)
+        assert d3.name == "Trabajo (copia 3)"
+        assert d3.id != base.id && d3.id != d.id && d3.id != d2.id
+    }
+}

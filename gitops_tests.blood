@@ -1,0 +1,355 @@
+namespace gitprofileswitcher
+
+priv fn full_profile() -> Profile {
+    Profile {
+        id: "p-1",
+        name: "Trabajo",
+        user_name: "octocat",
+        user_email: "octocat@example.com",
+        ssh_key_path: .Some("~/.ssh/work"),
+        gh_account: .Some("octocat"),
+        signing_key: .Some("KEY1"),
+        default_branch: .Some("main"),
+        extra_config: [
+            ConfigPair { key: "core.autocrlf", value: "input" },
+            ConfigPair { key: "core.editor", value: "code --wait" },
+        ],
+    }
+}
+
+priv fn basic_profile() -> Profile {
+    Profile { id: "p-2", name: "Trabajo", user_name: "octocat", user_email: "octocat@example.com" }
+}
+
+priv fn readback_rule() -> FakeRule {
+    FakeRule { contains: "--get user.email", ok: true, stdout: "octocat@example.com\n" }
+}
+
+test "apply success runs steps in order including new config fields" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ssh_path = t.join("ssh-config")?
+        let fake = FakeRunner { rules: [readback_rule()] }
+        let opts = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .Some("gh") }
+        let report = apply_with(full_profile(), opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+
+        assert report.success
+        let expected: Vec<str> = [
+            "git user.name", "git user.email", "verificacion user.email",
+            "git user.signingkey", "git commit.gpgsign", "git init.defaultBranch",
+            "git core.autocrlf", "git core.editor", "ssh github.com", "gh auth switch",
+        ]
+        assert report.steps.len() == expected.len()
+        for i in 0..expected.len() {
+            assert report.steps[i].name == expected[i]
+            assert report.steps[i].status == StepStatus.Ok
+        }
+        assert report.steps[0].message == "octocat"
+        assert report.steps[2].message == "Coincide con el perfil."
+        assert report.steps[3].message == "KEY1"
+        assert report.steps[8].message == "Bloque actualizado."
+        assert report.steps[9].message == "Cuenta activa: octocat."
+
+        assert fake.calls.len() == 9
+        assert fake.calls[0].exe == "git"
+        assert fake.calls[0].timeout_ns == GIT_TIMEOUT_NS
+        assert fake_call_args(fake, 0) == "config --global user.name octocat"
+        assert fake_call_args(fake, 1) == "config --global user.email octocat@example.com"
+        assert fake_call_args(fake, 2) == "config --global --get user.email"
+        assert fake_call_args(fake, 3) == "config --global user.signingkey KEY1"
+        assert fake_call_args(fake, 4) == "config --global commit.gpgsign true"
+        assert fake_call_args(fake, 5) == "config --global init.defaultBranch main"
+        assert fake_call_args(fake, 6) == "config --global core.autocrlf input"
+        assert fake_call_args(fake, 7) == "config --global core.editor code --wait"
+        assert fake.calls[7].args.len() == 4
+        assert fake.calls[7].args[3] == "code --wait"
+        assert fake.calls[8].exe == "gh"
+        assert fake.calls[8].timeout_ns == GH_TIMEOUT_NS
+        assert fake.calls[8].args.len() == 4
+        assert fake_call_args(fake, 8) == "auth switch --user octocat"
+
+        let content = std.sys.Fs.read_text(ssh_path)?
+        assert content.contains("IdentityFile ~/.ssh/work")
+        assert content.contains(BEGIN_MARKER) && content.contains(END_MARKER)
+    }
+}
+
+test "apply git failure stops remaining steps" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-fail")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ssh_path = t.join("ssh-config")?
+        let fake = FakeRunner {
+            rules: [FakeRule { contains: "user.name", ok: false, stderr: "fatal: no se pudo escribir" }],
+        }
+        let opts = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .Some("gh") }
+        let report = apply_with(full_profile(), opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+
+        assert !report.success
+        assert report.steps.len() == 1
+        assert report.steps[0].name == "git user.name"
+        assert report.steps[0].status == StepStatus.Error
+        assert report.steps[0].message == "git fallo: fatal: no se pudo escribir"
+        assert !std.sys.Fs.exists(ssh_path)?
+        assert fake.calls.len() == 1
+    }
+}
+
+test "apply missing gh is warning but still successful" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-nogh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = Profile { id: "p-3", name: "Trabajo", user_name: "octocat", user_email: "octocat@example.com", gh_account: .Some("octocat") }
+        let fake = FakeRunner { rules: [readback_rule()] }
+        let opts = ApplyOptions { ssh_config_path: t.join("ssh-config")?, gh_path: .None }
+        let report = apply_with(p, opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+
+        assert report.success
+        assert report.steps.len() == 4
+        assert report.steps[3].name == "gh auth switch"
+        assert report.steps[3].status == StepStatus.Warning
+        assert report.steps[3].message == "No se encontro el ejecutable gh; se omitio el cambio de cuenta."
+        assert fake.calls.len() == 3
+    }
+}
+
+test "apply blank gh path is treated as missing gh" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-blankgh")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = Profile { id: "p-3b", name: "Trabajo", user_name: "octocat", user_email: "octocat@example.com", gh_account: .Some("octocat") }
+        let fake = FakeRunner { rules: [readback_rule()] }
+        let opts = ApplyOptions { ssh_config_path: t.join("ssh-config")?, gh_path: .Some("   ") }
+        let report = apply_with(p, opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert report.success
+        assert report.steps[3].status == StepStatus.Warning
+        assert fake.calls.len() == 3
+    }
+}
+
+test "apply verification mismatch aborts with readback message" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-verify")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ssh_path = t.join("ssh-config")?
+        let fake = FakeRunner {
+            rules: [FakeRule { contains: "--get user.email", ok: true, stdout: "otro@example.com\n" }],
+        }
+        let opts = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .Some("gh") }
+        let report = apply_with(full_profile(), opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+
+        assert !report.success
+        assert report.steps.len() == 3
+        assert report.steps[2].name == "verificacion user.email"
+        assert report.steps[2].status == StepStatus.Error
+        assert report.steps[2].message == "git global quedo en 'otro@example.com' en lugar de 'octocat@example.com'."
+        assert !std.sys.Fs.exists(ssh_path)?
+        assert fake.calls.len() == 3
+    }
+}
+
+test "apply verification empty or missing readback says vacio" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-vacio")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ssh_path = t.join("ssh-config")?
+        let empty = FakeRunner { rules: [FakeRule { contains: "--get user.email", ok: true, stdout: "  \n" }] }
+        let opts = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .None }
+        let r1 = apply_with(basic_profile(), opts) { exe, args, timeout => fake_answer(mut empty, exe, args, timeout) }
+        assert !r1.success
+        assert r1.steps[2].message == "git global quedo en '(vacio)' en lugar de 'octocat@example.com'."
+
+        let missing = FakeRunner { default_ok: true, default_stdout: "", default_stderr: "" }
+        let opts2 = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .None }
+        let r2 = apply_with(basic_profile(), opts2) { exe, args, timeout => fake_answer(mut missing, exe, args, timeout) }
+        assert !r2.success
+        assert r2.steps[2].message == "git global quedo en '(vacio)' en lugar de 'octocat@example.com'."
+    }
+}
+
+test "apply gh failure is warning and keeps success" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-ghfail")?
+        defer std.test.TempDir.close_quiet(move t)
+        let p = Profile { id: "p-4", name: "Trabajo", user_name: "octocat", user_email: "octocat@example.com", gh_account: .Some("octocat") }
+        let fake = FakeRunner {
+            rules: [readback_rule(), FakeRule { contains: "auth switch", ok: false, stderr: "not logged in" }],
+        }
+        let opts = ApplyOptions { ssh_config_path: t.join("ssh-config")?, gh_path: .Some("gh") }
+        let report = apply_with(p, opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert report.success
+        assert report.steps[3].name == "gh auth switch"
+        assert report.steps[3].status == StepStatus.Warning
+        assert report.steps[3].message == "gh fallo: not logged in"
+        assert fake.calls.len() == 4
+    }
+}
+
+test "apply validation errors abort before running any process" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-invalid")?
+        defer std.test.TempDir.close_quiet(move t)
+        let fake = FakeRunner {}
+        let opts = ApplyOptions { ssh_config_path: t.join("ssh-config")?, gh_path: .Some("gh") }
+        let report = apply_with(Profile {}, opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert !report.success
+        assert report.steps.len() == 1
+        assert report.steps[0].name == "Validacion"
+        assert report.steps[0].status == StepStatus.Error
+        assert report.steps[0].message == "El nombre es obligatorio. git user.name es obligatorio. git user.email es obligatorio."
+        assert fake.calls.len() == 0
+    }
+}
+
+test "apply ssh manual host error aborts without gh" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-sshfail")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ssh_path = t.join("ssh-config")?
+        std.sys.write_text(ssh_path, "Host github.com\n    User git\n")?
+        let p = Profile {
+            id: "p-5", name: "Trabajo", user_name: "octocat", user_email: "octocat@example.com",
+            ssh_key_path: .Some("~/.ssh/work"), gh_account: .Some("octocat"),
+        }
+        let fake = FakeRunner { rules: [readback_rule()] }
+        let opts = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .Some("gh") }
+        let report = apply_with(p, opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert !report.success
+        assert report.steps.len() == 4
+        assert report.steps[3].name == "ssh github.com"
+        assert report.steps[3].status == StepStatus.Error
+        assert report.steps[3].message.contains("Host github.com")
+        assert fake.calls.len() == 3
+        assert std.sys.Fs.read_text(ssh_path)? == "Host github.com\n    User git\n"
+    }
+}
+
+test "apply ssh twice reports sin cambios on second run" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-apply-ssh2")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ssh_path = t.join("ssh-config")?
+        let p = Profile {
+            id: "p-6", name: "Trabajo", user_name: "octocat", user_email: "octocat@example.com",
+            ssh_key_path: .Some("~/.ssh/work"),
+        }
+        let fake = FakeRunner { rules: [readback_rule()] }
+        let opts = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .None }
+        let first = apply_with(p.clone(), opts) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert first.success
+        assert first.steps[3].message == "Bloque actualizado."
+        let opts2 = ApplyOptions { ssh_config_path: ssh_path.clone(), gh_path: .None }
+        let second = apply_with(p, opts2) { exe, args, timeout => fake_answer(mut fake, exe, args, timeout) }
+        assert second.success
+        assert second.steps[3].message == "Sin cambios."
+    }
+}
+
+test "preview lists planned actions matching apply order" {
+    let items = preview(full_profile(), "C:/keys/ssh/config", true)
+    assert items.len() == 10
+    assert items[0].kind == PreviewKind.Git
+    assert items[0].title == "git config --global user.name \"octocat\""
+    assert items[1].title == "git config --global user.email \"octocat@example.com\""
+    assert items[2].title == "git config --global --get user.email"
+    assert items[3].title == "git config --global user.signingkey \"KEY1\""
+    assert items[4].title == "git config --global commit.gpgsign \"true\""
+    assert items[5].title == "git config --global init.defaultBranch \"main\""
+    assert items[6].title == "git config --global core.autocrlf \"input\""
+    assert items[7].title == "git config --global core.editor \"code --wait\""
+    assert items[8].kind == PreviewKind.Ssh
+    assert items[8].title == "Actualizar bloque gestionado en C:/keys/ssh/config → IdentityFile ~/.ssh/work"
+    assert items[9].kind == PreviewKind.Gh
+    assert items[9].title == "gh auth switch --user \"octocat\""
+    assert items[9].detail == "Cuenta activa: octocat."
+}
+
+test "preview handles missing gh, validation errors and quote escaping" {
+    let p = Profile { id: "p-7", name: "Trabajo", user_name: "octocat", user_email: "octocat@example.com", gh_account: .Some("octocat") }
+    let no_gh = preview(p, "/tmp/ssh", false)
+    assert no_gh.len() == 4
+    assert no_gh[3].kind == PreviewKind.Gh
+    assert no_gh[3].title == "gh auth switch"
+    assert no_gh[3].detail == "No se encontro el ejecutable gh; se omitio el cambio de cuenta."
+
+    let bad = preview(Profile {}, "/tmp/ssh", true)
+    assert bad.len() == 1
+    assert bad[0].kind == PreviewKind.Validation
+    assert bad[0].title == "Validacion"
+    assert bad[0].detail == "El nombre es obligatorio. git user.name es obligatorio. git user.email es obligatorio."
+
+    let esc = Profile { id: "p-8", name: "T", user_name: "octo \"cat\"", user_email: "u@e.com" }
+    let quoted = preview(esc, "/tmp/ssh", true)
+    assert quoted.len() == 3
+    assert quoted[0].title == "git config --global user.name \"octo \\\"cat\\\"\""
+    assert quote_display("a\"b") == "\"a\\\"b\""
+}
+
+test "proc_message prefers trimmed stderr then stdout" {
+    let both = ProcResult { ok: false, stdout: " out \n", stderr: " err \n" }
+    assert proc_message(both) == "err"
+    let only_out = ProcResult { ok: false, stdout: " out \n", stderr: "   " }
+    assert proc_message(only_out) == "out"
+    let none = ProcResult { ok: true, stdout: " ", stderr: "" }
+    assert proc_message(none) == ""
+}
+
+test "current_email_with and drift_with compare case-insensitively" {
+    let fake = FakeRunner {
+        rules: [FakeRule { contains: "--get user.email", ok: true, stdout: "Otro@Example.com\n" }],
+    }
+    let email = current_email_with { exe, args, t => fake_answer(mut fake, exe, args, t) }
+    assert email == .Some("Otro@Example.com")
+    let same = Profile { id: "p", name: "N", user_name: "u", user_email: "otro@example.com" }
+    let none = drift_with(same) { exe, args, t => fake_answer(mut fake, exe, args, t) }
+    assert none.is_none()
+    let other = Profile { id: "p", name: "N", user_name: "u", user_email: "x@y.com" }
+    let drifted = drift_with(other.clone()) { exe, args, t => fake_answer(mut fake, exe, args, t) }
+    assert drifted == .Some("Otro@Example.com")
+
+    let failing = FakeRunner { default_ok: false, default_stderr: "fatal: not set" }
+    let missing = current_email_with { exe, args, t => fake_answer(mut failing, exe, args, t) }
+    assert missing.is_none()
+    let no_drift = drift_with(other) { exe, args, t => fake_answer(mut failing, exe, args, t) }
+    assert no_drift.is_none()
+}
+
+test "current_name_with reads trimmed global user.name" {
+    let fake = FakeRunner {
+        rules: [FakeRule { contains: "--get user.name", ok: true, stdout: "  Ana Garcia \n" }],
+    }
+    let name = current_name_with { exe, args, t => fake_answer(mut fake, exe, args, t) }
+    assert name == .Some("Ana Garcia")
+    assert fake.calls.len() == 1
+    assert fake_call_args(fake, 0) == "config --global --get user.name"
+    let failing = FakeRunner { default_ok: false, default_stderr: "fatal: not set" }
+    let missing = current_name_with { exe, args, t => fake_answer(mut failing, exe, args, t) }
+    assert missing.is_none()
+}
+
+test "find_gh_on_path searches path entries" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-ghpath")?
+        defer std.test.TempDir.close_quiet(move t)
+        let bin = t.join("bin")?
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text(t.join("bin/gh.exe")?, "x")?
+        let sep = if std.os.target() is .Windows { ";" } else { ":" }
+        let path_var = "${t.join("nope")?}${sep}${bin}${sep}"
+        let found = find_gh_on_path(path_var, "gh.exe")
+        assert found == .Some(std.path.join(bin, "gh.exe"))
+        let missing = find_gh_on_path("", "gh.exe")
+        assert missing.is_none()
+        let missing2 = find_gh_on_path(t.join("empty")?, "gh.exe")
+        assert missing2.is_none()
+    }
+}
+
+test "run_live missing executable reports Spanish error" {
+    provide { std.sys.Host } {
+        let r = run_live("gps-definitely-missing-exe", ["--version"], 1_000_000_000)
+        assert !r.ok
+        assert r.stderr.starts_with("No se pudo ejecutar 'gps-definitely-missing-exe':")
+    }
+}

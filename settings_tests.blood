@@ -1,0 +1,79 @@
+namespace gitprofileswitcher
+
+test "settings roundtrip persists camelCase json atomically" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-settings")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        let s = AppSettings { theme: "tinta", reduce_motion: true, confirm_before_apply: false, auto_import: false, advanced_open: true }
+        let r = save_settings(dir, s)
+        assert r.is_ok()
+        let path = settings_path(dir)
+        assert std.sys.Fs.exists(path)?
+        let json = std.sys.Fs.read_text(path)?
+        assert json.contains("\"theme\": \"tinta\"")
+        assert json.contains("\"reduceMotion\": true")
+        assert json.contains("\"confirmBeforeApply\": false")
+        assert json.contains("\"autoImport\": false")
+        assert json.contains("\"advancedOpen\": true")
+        let loaded = load_settings(dir)
+        assert loaded == s
+        let entries = std.sys.Fs.list(dir)?
+        assert entries.len() == 1
+        assert entries[0].name == "settings.json"
+    }
+}
+
+test "settings missing file returns defaults without creating it" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-settings-missing")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        let s = load_settings(dir)
+        assert s == AppSettings {}
+        assert s.theme == "cream"
+        assert s.reduce_motion == false
+        assert s.confirm_before_apply == true
+        assert s.auto_import == true
+        assert s.advanced_open == false
+        assert !std.sys.Fs.exists(settings_path(dir))?
+    }
+}
+
+test "settings corrupt or wrong-type json falls back to defaults" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-settings-corrupt")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(settings_path(dir), "{ roto")?
+        assert load_settings(dir) == AppSettings {}
+        std.sys.write_text(settings_path(dir), "{\"theme\": \"tinta\", \"reduceMotion\": \"yes\"}")?
+        assert load_settings(dir) == AppSettings {}
+        std.sys.write_text(settings_path(dir), "   ")?
+        assert load_settings(dir) == AppSettings {}
+    }
+}
+
+test "settings normalize theme and unknown values" {
+    let n1 = normalize_settings(AppSettings { theme: " TINTA " })
+    assert n1.theme == "tinta"
+    let n2 = normalize_settings(AppSettings { theme: "neon" })
+    assert n2.theme == "cream"
+    let n3 = normalize_settings(AppSettings { theme: "" })
+    assert n3.theme == "cream"
+    assert normalize_settings(AppSettings {}).theme == "cream"
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("gps-settings-norm")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.join("cfg")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(settings_path(dir), "{\"theme\":\"TINTA\",\"confirmBeforeApply\":false}")?
+        let loaded = load_settings(dir)
+        assert loaded.theme == "tinta"
+        assert loaded.confirm_before_apply == false
+        assert loaded.auto_import == true
+        std.sys.write_text(settings_path(dir), "{\"theme\":\"neon\"}")?
+        assert load_settings(dir).theme == "cream"
+    }
+}

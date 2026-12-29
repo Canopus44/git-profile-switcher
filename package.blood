@@ -1,0 +1,13 @@
+Package {
+    name: "gitprofileswitcher"
+    version: "2.0.0"
+    entry: "gitprofileswitcher.main"
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }]
+    windows: Windows {
+        icon: "assets/icon.ico"
+        product: "Git Profile Switcher"
+        description: "Cambia tu identidad de git con un clic"
+        company: "Canopus44"
+        copyright: "MIT License"
+    }
+}

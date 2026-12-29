@@ -1,0 +1,743 @@
+namespace gitprofileswitcher
+
+/// Form input that produced an edit message.
+@derive(Copy, Eq)
+pub enum EditField {
+    Name
+    Gh
+    GitName
+    Email
+    Ssh
+    Signing
+    Branch
+    Extra
+    Search
+    Palette
+}
+
+@derive(Copy, Eq)
+pub enum Tone {
+    Neutral
+    Ok
+    Warn
+    Error
+}
+
+@derive(Copy, Eq)
+pub enum ModalKind {
+    None
+    ConfirmApply
+    ConfirmDelete
+    ConfirmUndo
+    ConfirmResetSettings
+    Report
+}
+
+@derive(Copy, Eq)
+pub enum Tab {
+    Profile
+    Settings
+    About
+}
+
+/// One command-palette action.
+@derive(Copy, Eq)
+pub enum PaletteAction {
+    SelectProfile
+    New
+    Save
+    RequestApply
+    ImportSystem
+    RequestUndo
+    ExportBackup
+    ImportBackup
+    GoSettings
+    GoAbout
+    ToggleTheme
+}
+
+/// One filtered command-palette row.
+pub struct PaletteEntry {
+    pub action: PaletteAction = .New
+    pub profile_id: str = ""
+    pub color_seed: str = ""
+    pub title: str = ""
+    pub hint: str = ""
+}
+
+/// Inline validation messages per field (all None when the form is valid).
+pub struct FormErrors {
+    pub name: Option<str> = .None
+    pub git_name: Option<str> = .None
+    pub email: Option<str> = .None
+    pub ssh: Option<str> = .None
+    pub signing: Option<str> = .None
+    pub branch: Option<str> = .None
+    pub extra: Option<str> = .None
+    pub general: Option<str> = .None
+}
+
+/// One row of a result modal.
+pub struct ReportLine {
+    pub status: StepStatus = .Ok
+    pub name: str = ""
+    pub message: str = ""
+}
+
+/// Content of the result modal; kept after closing so the footer can reopen it.
+pub struct ReportView {
+    pub title: str = ""
+    pub lines: Vec<ReportLine> = []
+    pub final_line: str = ""
+    pub ok: bool = false
+    pub has_report: bool = false
+}
+
+/// Messages sent from the view to the update function.
+pub enum Msg {
+    Edit { field: EditField, change: ui.FieldChange }
+    SelectProfile { id: str }
+    New
+    FocusSearch
+    Save
+    RequestApply
+    OpenReport
+    ConfirmApply
+    RequestDelete
+    ConfirmDelete
+    Duplicate
+    RequestUndo
+    ConfirmUndo
+    ImportSystem
+    ExportBackup
+    ImportBackup
+    RefreshDrift
+    CloseModal
+    ToggleAdvanced
+    SetTab { tab: Tab }
+    SetTheme { theme: str }
+    ToggleReduceMotion
+    ToggleConfirmApply
+    ToggleAutoImport
+    ToggleAdvancedOpen
+    RequestResetSettings
+    ConfirmResetSettings
+    OpenUrl { url: str }
+    OpenFolder { path: str }
+    OpenPalette
+    ClosePalette
+    PalettePick { action: PaletteAction, profile_id: str }
+}
+
+/// Color tokens for one theme (Cream light default, Tinta dark).
+pub struct Palette {
+    pub dark: bool
+    pub bg: ui.Color
+    pub sidebar: ui.Color
+    pub surface: ui.Color
+    pub surface2: ui.Color
+    pub surface3: ui.Color
+    pub ink: ui.Color
+    pub ink2: ui.Color
+    pub ink3: ui.Color
+    pub accent: ui.Color
+    pub accent_strong: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
+    pub on_accent: ui.Color
+    pub accent_soft: ui.Color
+    pub accent_ink: ui.Color
+    pub good: ui.Color
+    pub good_bg: ui.Color
+    pub warn: ui.Color
+    pub warn_bg: ui.Color
+    pub danger: ui.Color
+    pub danger_bg: ui.Color
+    pub hairline: ui.Color
+    pub hairline_strong: ui.Color
+    pub on_color: ui.Color
+    pub knob: ui.Color
+    pub shadow_alpha: f32
+    pub scrim: ui.Color
+}
+
+/// Signature "Cream" light palette: warm paper, ink text, caramel accent.
+pub fn palette_cream() -> Palette {
+    Palette {
+        dark: false,
+        bg: ui.Color.from_rgb(0xFBF7F0, 1.0),
+        sidebar: ui.Color.from_rgb(0xF5EEE2, 1.0),
+        surface: ui.Color.from_rgb(0xFFFDF9, 1.0),
+        surface2: ui.Color.from_rgb(0xF5EEE2, 1.0),
+        surface3: ui.Color.from_rgb(0xEDE3D2, 1.0),
+        ink: ui.Color.from_rgb(0x2B2620, 1.0),
+        ink2: ui.Color.from_rgb(0x6A6155, 1.0),
+        ink3: ui.Color.from_rgb(0x8E8273, 1.0),
+        accent: ui.Color.from_rgb(0xC98A4B, 1.0),
+        accent_strong: ui.Color.from_rgb(0x8F5B22, 1.0),
+        accent_hover: ui.Color.from_rgb(0x7A4E1D, 1.0),
+        accent_pressed: ui.Color.from_rgb(0x6A4217, 1.0),
+        on_accent: ui.Color.from_rgb(0xFFFDF9, 1.0),
+        accent_soft: ui.Color.from_rgb(0xF0DCC4, 1.0),
+        accent_ink: ui.Color.from_rgb(0x7A4E1D, 1.0),
+        good: ui.Color.from_rgb(0x557A47, 1.0),
+        good_bg: ui.Color.from_rgb(0xE7EFE1, 1.0),
+        warn: ui.Color.from_rgb(0x9A5F1C, 1.0),
+        warn_bg: ui.Color.from_rgb(0xF5E6D1, 1.0),
+        danger: ui.Color.from_rgb(0xB4543F, 1.0),
+        danger_bg: ui.Color.from_rgb(0xF6E0DA, 1.0),
+        hairline: ui.Color.from_rgb(0x2B2620, 0.08),
+        hairline_strong: ui.Color.from_rgb(0x2B2620, 0.16),
+        on_color: ui.Color.from_rgb(0xFFFDF9, 1.0),
+        knob: ui.Color.from_rgb(0xFFFFFF, 1.0),
+        shadow_alpha: 0.10,
+        scrim: ui.Color.from_rgb(0x2B2620, 0.34),
+    }
+}
+
+/// "Tinta" dark palette: warm espresso surfaces with caramel accents.
+pub fn palette_tinta() -> Palette {
+    Palette {
+        dark: true,
+        bg: ui.Color.from_rgb(0x16130F, 1.0),
+        sidebar: ui.Color.from_rgb(0x1B1713, 1.0),
+        surface: ui.Color.from_rgb(0x201C17, 1.0),
+        surface2: ui.Color.from_rgb(0x2A251E, 1.0),
+        surface3: ui.Color.from_rgb(0x342E25, 1.0),
+        ink: ui.Color.from_rgb(0xF4EEE4, 1.0),
+        ink2: ui.Color.from_rgb(0xB7AB9A, 1.0),
+        ink3: ui.Color.from_rgb(0x857A6B, 1.0),
+        accent: ui.Color.from_rgb(0xD29A5C, 1.0),
+        accent_strong: ui.Color.from_rgb(0xC98A4B, 1.0),
+        accent_hover: ui.Color.from_rgb(0xD9A35C, 1.0),
+        accent_pressed: ui.Color.from_rgb(0xB27A3E, 1.0),
+        on_accent: ui.Color.from_rgb(0x1F1A14, 1.0),
+        accent_soft: ui.Color.from_rgb(0x3A2E20, 1.0),
+        accent_ink: ui.Color.from_rgb(0xE7C08F, 1.0),
+        good: ui.Color.from_rgb(0x8FB07D, 1.0),
+        good_bg: ui.Color.from_rgb(0x24301F, 1.0),
+        warn: ui.Color.from_rgb(0xD9A45E, 1.0),
+        warn_bg: ui.Color.from_rgb(0x392B1A, 1.0),
+        danger: ui.Color.from_rgb(0xE08A75, 1.0),
+        danger_bg: ui.Color.from_rgb(0x3B211C, 1.0),
+        hairline: ui.Color.from_rgb(0xFFFFFF, 0.08),
+        hairline_strong: ui.Color.from_rgb(0xFFFFFF, 0.16),
+        on_color: ui.Color.from_rgb(0xFFFDF9, 1.0),
+        knob: ui.Color.from_rgb(0xF4EEE4, 1.0),
+        shadow_alpha: 0.28,
+        scrim: ui.Color.from_rgb(0x000000, 0.55),
+    }
+}
+
+pub fn theme(settings: AppSettings) -> Palette {
+    if std.text.eq_ignore_ascii_case(settings.theme.trim(), "tinta") {
+        palette_tinta()
+    } else {
+        palette_cream()
+    }
+}
+
+/// Deterministic identity color for a profile name (8 warm hues, FNV-1a on trimmed lowercase).
+@overflow(wrap)
+pub fn profile_color(name: str) -> ui.Color {
+    let key = std.text.lower(name.trim())
+    let h: u64 = 14695981039346656037
+    for i in 0..key.len() {
+        h = (h ^ key.byte(i).to_u64()) * 1099511628211
+    }
+    match h % 8 {
+        0 => ui.Color.from_rgb(0xC8663F, 1.0),
+        1 => ui.Color.from_rgb(0xC58A4C, 1.0),
+        2 => ui.Color.from_rgb(0x7D8F4E, 1.0),
+        3 => ui.Color.from_rgb(0x3E8C8A, 1.0),
+        4 => ui.Color.from_rgb(0x9B5C8D, 1.0),
+        5 => ui.Color.from_rgb(0x5B6AB0, 1.0),
+        6 => ui.Color.from_rgb(0xB4543F, 1.0),
+        _ => ui.Color.from_rgb(0xB8933A, 1.0),
+    }
+}
+
+/// Full application state for the desktop window.
+pub struct AppState {
+    pub profiles: Vec<Profile> = []
+    pub active_id: Option<str> = .None
+    pub selected_id: Option<str> = .None
+    pub creating: bool = false
+    pub f_name: ui.TextField = ui.TextField {}
+    pub f_gh: ui.TextField = ui.TextField {}
+    pub f_git_name: ui.TextField = ui.TextField {}
+    pub f_email: ui.TextField = ui.TextField {}
+    pub f_ssh: ui.TextField = ui.TextField {}
+    pub f_signing: ui.TextField = ui.TextField {}
+    pub f_branch: ui.TextField = ui.TextField {}
+    pub f_extra: ui.TextField = ui.TextField {}
+    pub f_search: ui.TextField = ui.TextField {}
+    pub f_palette: ui.TextField = ui.TextField {}
+    pub show_advanced: bool = false
+    pub errors: FormErrors = FormErrors {}
+    pub gh_accounts: Vec<str> = []
+    pub gh_found: bool = false
+    pub modal: ModalKind = .None
+    pub preview_items: Vec<PreviewItem> = []
+    pub report: ReportView = ReportView {}
+    pub delete_id: str = ""
+    pub delete_name: str = ""
+    pub drift_actual: Option<str> = .None
+    pub global_name: Option<str> = .None
+    pub global_email: Option<str> = .None
+    pub undo_name: Option<str> = .None
+    pub busy: bool = false
+    pub summary: str = ""
+    pub summary_tone: Tone = .Neutral
+    pub settings: AppSettings = AppSettings {}
+    pub tab: Tab = .Profile
+    pub palette_open: bool = false
+    pub ssh_path: str = ""
+    pub config_path: str = ""
+    pub gh_hosts_path_value: str = ""
+}
+
+/// Trimmed optional text; blank becomes None.
+pub fn non_blank_str(v: str) -> Option<str> {
+    let t = v.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// True when the optional text holds a non-blank value.
+pub fn opt_has(v: Option<str>) -> bool {
+    match v {
+        .Some(x) => !x.trim().is_empty(),
+        .None => false,
+    }
+}
+
+/// Map validate() messages onto the editor fields; unknown messages go to `general`.
+pub fn form_errors(profile: Profile) -> FormErrors {
+    let fe = FormErrors {}
+    let general = ""
+    for e in validate(profile) {
+        if e == "El nombre es obligatorio." {
+            fe.name = .Some(e.clone())
+        } else if e == "git user.name es obligatorio." {
+            fe.git_name = .Some(e.clone())
+        } else if e == "git user.email es obligatorio." || e == "git user.email debe contener '@'." {
+            fe.email = .Some(e.clone())
+        } else if e.contains("signingKey") {
+            fe.signing = .Some(e.clone())
+        } else if e.contains("defaultBranch") {
+            fe.branch = .Some(e.clone())
+        } else if e.contains("Config extra") {
+            fe.extra = .Some(e.clone())
+        } else if general.is_empty() {
+            general = e.clone()
+        } else {
+            general = "${general} ${e}"
+        }
+    }
+    fe.general = if general.is_empty() { .None } else { .Some(general) }
+    fe
+}
+
+pub fn has_form_errors(e: FormErrors) -> bool {
+    e.name.is_some() || e.git_name.is_some() || e.email.is_some() || e.ssh.is_some()
+        || e.signing.is_some() || e.branch.is_some() || e.extra.is_some() || e.general.is_some()
+}
+
+/// Extra config as the single-line editor text: `k = v; k2 = v2`.
+pub fn extra_config_to_field(pairs: [ConfigPair]) -> str {
+    format_extra_config(pairs).replace("\n", "; ")
+}
+
+/// Single-line editor text back to pairs: `;` separates entries, then `key = value` lines.
+pub fn extra_config_from_field(text: str) -> Vec<ConfigPair> {
+    parse_extra_config(text.replace(";", "\n"))
+}
+
+/// Local `HH:MM` from a wall-clock timestamp (ns since epoch) plus UTC offset in seconds.
+pub fn format_hhmm(wall_ns: i64, offset_secs: i64) -> str {
+    let total = wall_ns / 1_000_000_000 + offset_secs
+    let day = total % 86_400
+    let day_pos = if day < 0 { day + 86_400 } else { day }
+    let hh = day_pos / 3600
+    let mm = (day_pos % 3600) / 60
+    let hs = if hh < 10 { "0${hh}" } else { "${hh}" }
+    let ms = if mm < 10 { "0${mm}" } else { "${mm}" }
+    "${hs}:${ms}"
+}
+
+pub fn clock_hhmm() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0 }
+    format_hhmm(t.ns, off)
+}
+
+/// Truncate to at most `max_bytes` bytes (UTF-8 safe) ending with a real "…" (3 bytes).
+/// Budgets under 3 bytes keep the longest prefix on a char boundary without the ellipsis.
+pub fn elide(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0 || s.len() <= max_bytes {
+        return s.clone()
+    }
+    if max_bytes < 3 {
+        let safe = s.floor_char_boundary(max_bytes)
+        return s[..safe].clone()
+    }
+    let keep = s.floor_char_boundary(max_bytes - 3)
+    "${s[..keep].clone()}…"
+}
+
+/// Scroll-list height for report rows: 28pt base row, +20pt with a message, +8pt trailing,
+/// clamped to 56..560. Ten report steps with messages compute 488pt (no scrolling, modal still
+/// inside the 760pt window); longer reports scroll.
+pub fn report_list_height(lines: [ReportLine]) -> f32 {
+    let total: f32 = 8.0
+    for line in lines {
+        total += 28.0
+        if !line.message.is_empty() {
+            total += 20.0
+        }
+    }
+    if total > 560.0 { 560.0 } else if total < 56.0 { 56.0 } else { total }
+}
+
+/// Scroll-list height for preview rows: 28pt base row, +20pt with a detail, +8pt trailing,
+/// clamped to 56..560. Ten preview items with details compute 488pt (no scrolling).
+pub fn preview_list_height(items: [PreviewItem]) -> f32 {
+    let total: f32 = 8.0
+    for item in items {
+        total += 28.0
+        if !item.detail.is_empty() {
+            total += 20.0
+        }
+    }
+    if total > 560.0 { 560.0 } else if total < 56.0 { 56.0 } else { total }
+}
+
+/// Scroll-list height for command-palette rows (44pt each, +8 trailing, clamped 56..380).
+pub fn palette_list_height(count: u64) -> f32 {
+    let total = count.to_f32() * 44.0 + 8.0
+    if total > 380.0 { 380.0 } else if total < 56.0 { 56.0 } else { total }
+}
+
+/// Tone of a whole report: Ok when it succeeded, Error if any line failed, else Warn.
+pub fn report_tone(r: ReportView) -> Tone {
+    if r.ok {
+        return .Ok
+    }
+    for line in r.lines {
+        if line.status is .Error {
+            return .Error
+        }
+    }
+    .Warn
+}
+
+pub fn report_lines(steps: [StepResult]) -> Vec<ReportLine> {
+    let out: Vec<ReportLine> = []
+    for s in steps {
+        out.push(ReportLine { status: s.status, name: s.name.clone(), message: s.message.clone() })
+    }
+    out
+}
+
+/// Profile draft built from the editor fields (same rules Save uses).
+pub fn draft_profile(s: AppState) -> Profile {
+    let existing_id = match s.selected_id {
+        .Some(id) => id.clone(),
+        .None => "",
+    }
+    Profile {
+        id: existing_id,
+        name: s.f_name.value.trim(),
+        user_name: s.f_git_name.value.trim(),
+        user_email: s.f_email.value.trim(),
+        ssh_key_path: non_blank_str(s.f_ssh.value),
+        gh_account: non_blank_str(s.f_gh.value),
+        signing_key: non_blank_str(s.f_signing.value),
+        default_branch: non_blank_str(s.f_branch.value),
+        extra_config: extra_config_from_field(s.f_extra.value),
+    }
+}
+
+/// One line of the live git-diff preview ("=" unchanged, "-" current, "+" new).
+@derive(Eq)
+pub struct DiffLine {
+    pub sign: str
+    pub text: str
+}
+
+/// Diff lines for git user.name and user.email: unchanged values show once with "=".
+pub fn identity_diff(current_name: Option<str>, current_email: Option<str>, draft: Profile) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    push_identity_diff(mut out, "user.name", current_name, draft.user_name)
+    push_identity_diff(mut out, "user.email", current_email, draft.user_email)
+    out
+}
+
+priv fn push_identity_diff(mut out: Vec<DiffLine>, label: str, current: Option<str>, next: str) {
+    let cur = opt_text(current).trim()
+    let val = next.trim()
+    if cur.is_empty() && val.is_empty() {
+        return
+    }
+    if !cur.is_empty() && !val.is_empty() && std.text.eq_ignore_ascii_case(cur, val) {
+        out.push(DiffLine { sign: "=", text: "${label}  ${elide(cur, 26)}" })
+        return
+    }
+    if !cur.is_empty() {
+        out.push(DiffLine { sign: "-", text: "${label}  ${elide(cur, 26)}" })
+    }
+    if !val.is_empty() {
+        out.push(DiffLine { sign: "+", text: "${label}  ${elide(val, 26)}" })
+    }
+}
+
+/// Preview items beyond the git user.name / user.email / verification steps (firma, rama,
+/// config extra, SSH, gh), for the compact live-preview list.
+pub fn extra_preview_items(draft: Profile, ssh_path: str, gh_found: bool) -> Vec<PreviewItem> {
+    let items = preview(draft, ssh_path, gh_found)
+    let out: Vec<PreviewItem> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        let skip = it.kind is .Validation
+            || (it.kind is .Git && (it.title.starts_with("git config --global user.name")
+                || it.title.starts_with("git config --global user.email")
+                || it.title.starts_with("git config --global --get user.email")))
+        if !skip {
+            out.push(PreviewItem { title: it.title.clone(), detail: it.detail.clone(), kind: it.kind })
+        }
+    }
+    out
+}
+
+/// Drift caption for the Identity Pass: only when the selected profile is the active one.
+pub fn pass_drift(selected_id: Option<str>, active_id: Option<str>, drift_actual: Option<str>) -> Option<str> {
+    match drift_actual {
+        .Some(cur) => match selected_id {
+            .Some(sel) => match active_id {
+                .Some(act) => if sel == act { .Some(cur.clone()) } else { .None },
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// "1 perfil" / "N perfiles".
+pub fn plural_profiles(n: u64) -> str {
+    if n == 1 { "1 perfil" } else { "${n} perfiles" }
+}
+
+/// "1 perfil importado" / "N perfiles importados".
+pub fn plural_imported(n: u64) -> str {
+    if n == 1 {
+        "${plural_profiles(n)} importado"
+    } else {
+        "${plural_profiles(n)} importados"
+    }
+}
+
+/// "1 perfil detectado" / "N perfiles detectados".
+pub fn plural_detected(n: u64) -> str {
+    if n == 1 {
+        "${plural_profiles(n)} detectado"
+    } else {
+        "${plural_profiles(n)} detectados"
+    }
+}
+
+/// "+1 config extra" / "+N config extra".
+pub fn extra_config_chip(n: u64) -> str {
+    if n == 1 { "+1 config extra" } else { "+${n} config extra" }
+}
+
+/// Compact one-line summary for the live preview: SSH rows become "~/.ssh/config → IdentityFile <key>".
+pub fn compact_preview_line(item: PreviewItem) -> str {
+    if item.kind is .Ssh {
+        let title = item.title
+        if find_opt(title, "IdentityFile ") is .Some(at) {
+            let tail = title[at..].clone()
+            return "~/.ssh/config → ${tail}"
+        }
+    }
+    item.title.clone()
+}
+
+/// Filtered command palette: profile jumps first, then app actions.
+pub fn palette_entries(profiles: [Profile], query: str) -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = []
+    let q = query.trim()
+    for p in profiles {
+        let title = "Cambiar a ${p.name}"
+        let hint = p.user_email
+        if q.is_empty() || contains_fold(title, q) || contains_fold(hint, q) {
+            out.push(PaletteEntry {
+                action: .SelectProfile,
+                profile_id: p.id.clone(),
+                color_seed: p.name.clone(),
+                title,
+                hint: hint.clone(),
+            })
+        }
+    }
+    let actions: Vec<PaletteEntry> = [
+        PaletteEntry { action: .New, title: "Nuevo perfil", hint: "Ctrl+N" },
+        PaletteEntry { action: .Save, title: "Guardar", hint: "Ctrl+S" },
+        PaletteEntry { action: .RequestApply, title: "Previsualizar y aplicar", hint: "Ctrl+Enter" },
+        PaletteEntry { action: .ImportSystem, title: "Importar del sistema", hint: "" },
+        PaletteEntry { action: .RequestUndo, title: "Deshacer último cambio", hint: "" },
+        PaletteEntry { action: .ExportBackup, title: "Exportar respaldo", hint: "" },
+        PaletteEntry { action: .ImportBackup, title: "Importar respaldo", hint: "" },
+        PaletteEntry { action: .GoSettings, title: "Ir a Ajustes", hint: "Ctrl+," },
+        PaletteEntry { action: .GoAbout, title: "Ir a Acerca", hint: "" },
+        PaletteEntry { action: .ToggleTheme, title: "Cambiar tema (Cream / Tinta)", hint: "" },
+    ]
+    for a in move actions {
+        if q.is_empty() || contains_fold(a.title, q) || contains_fold(a.hint, q) {
+            out.push(a)
+        }
+    }
+    out
+}
+
+/// Open an http(s) URL in the default browser: explorer.exe, then rundll32 fallback.
+pub fn open_url(url: str) -> bool needs { std.sys.Process } {
+    let target: Vec<str> = [url.clone()]
+    let r1 = run_live("explorer.exe", target, 5_000_000_000)
+    if r1.ok {
+        return true
+    }
+    let args: Vec<str> = ["url.dll,FileProtocolHandler", url.clone()]
+    let r2 = run_live("rundll32.exe", args, 5_000_000_000)
+    r2.ok
+}
+
+/// Open a folder in File Explorer. explorer.exe exits 1 even on success, so only a launch
+/// failure (spawn error or timeout) counts as false.
+pub fn open_folder(path: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [path.clone()]
+    let r = run_live("explorer.exe", args, 5_000_000_000)
+    !r.stderr.starts_with("No se pudo ejecutar") && !r.stderr.starts_with("Tiempo de espera")
+}
+
+/// Fill every editor field from a saved profile; also applies the advanced-open setting.
+pub fn load_form(mut s: AppState, p: Profile) {
+    s.selected_id = .Some(p.id.clone())
+    s.creating = false
+    s.f_name.set(p.name)
+    s.f_gh.set(opt_text(p.gh_account))
+    s.f_git_name.set(p.user_name)
+    s.f_email.set(p.user_email)
+    s.f_ssh.set(opt_text(p.ssh_key_path))
+    s.f_signing.set(opt_text(p.signing_key))
+    s.f_branch.set(opt_text(p.default_branch))
+    s.f_extra.set(extra_config_to_field(p.extra_config))
+    s.errors = FormErrors {}
+    s.modal = .None
+    s.show_advanced = s.settings.advanced_open
+}
+
+/// Option text for a field: Some(v) or empty.
+pub fn opt_text(v: Option<str>) -> str {
+    match v {
+        .Some(x) => x.clone(),
+        .None => "",
+    }
+}
+
+pub fn clear_fields(mut s: AppState) {
+    s.f_name.set("")
+    s.f_gh.set("")
+    s.f_git_name.set("")
+    s.f_email.set("")
+    s.f_ssh.set("")
+    s.f_signing.set("")
+    s.f_branch.set("")
+    s.f_extra.set("")
+    s.errors = FormErrors {}
+}
+
+/// Build the window state from disk: settings, profiles, system scan, auto-import on first run.
+pub fn init_state() -> AppState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cfg = config_dir()
+    let s = AppState {}
+    s.settings = load_settings(cfg)
+    s.config_path = cfg.clone()
+    s.ssh_path = ssh_config_path()
+    s.gh_hosts_path_value = gh_hosts_path()
+    let loaded = load_profiles(cfg)
+    s.profiles = loaded.data.profiles.clone()
+    s.active_id = loaded.data.active_profile_id.clone()
+    let load_ok = loaded.error.is_none()
+    if loaded.error is .Some(e) {
+        s.errors.general = .Some(e.clone())
+        s.summary = "No se pudo leer profiles.json."
+        s.summary_tone = .Error
+    }
+    let scan = scan_system()
+    s.gh_accounts = scan.gh_accounts.clone()
+    s.gh_found = find_gh().is_some()
+    if s.profiles.len() == 0 && load_ok && s.settings.auto_import {
+        let scan_profiles = scan.profiles.clone()
+        let scan_notes = scan.notes.clone()
+        let merged = merge(s.profiles, scan_profiles)
+        let count = merged.len()
+        let lines: Vec<ReportLine> = []
+        if count > 0 {
+            match save_profiles(cfg, merged, s.active_id.clone()) {
+                .Ok(_) => {
+                    s.profiles = merged
+                    lines.push(ReportLine { status: .Ok, name: "Importar", message: "${plural_detected(count)} en tu sistema" })
+                    s.summary = "${plural_detected(count)} en tu sistema."
+                    s.summary_tone = .Ok
+                }
+                .Err(e) => {
+                    s.errors.general = .Some(e)
+                    s.summary = "No se pudo guardar la importación automática."
+                    s.summary_tone = .Error
+                }
+            }
+        } else {
+            lines.push(ReportLine { status: .Warning, name: "Importar", message: "No se encontraron perfiles en tu sistema" })
+        }
+        for note in move scan_notes {
+            lines.push(ReportLine { status: .Warning, name: "Nota", message: note })
+        }
+        s.report = ReportView {
+            title: "Importar del sistema",
+            lines,
+            final_line: if count > 0 { "Perfiles detectados" } else { "Sin perfiles detectados" },
+            ok: count > 0,
+            has_report: true,
+        }
+    }
+    s.undo_name = match load_undo(cfg) {
+        .Some(snap) => .Some(snap.profile_name),
+        .None => .None,
+    }
+    let chosen = initial_selection(s)
+    match chosen {
+        .Some(p) => load_form(mut s, p),
+        .None => {
+            s.creating = false
+            s.selected_id = .None
+            s.show_advanced = s.settings.advanced_open
+        }
+    }
+    refresh_drift(mut s)
+    s
+}
+
+priv fn initial_selection(s: AppState) -> Option<Profile> {
+    let by_active: Option<Profile> = match s.active_id {
+        .Some(id) => match find_profile_index(s.profiles, id) {
+            .Some(ix) => .Some(s.profiles[ix].clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match by_active {
+        .Some(p) => .Some(p),
+        .None => if s.profiles.len() > 0 { .Some(s.profiles[0].clone()) } else { .None },
+    }
+}

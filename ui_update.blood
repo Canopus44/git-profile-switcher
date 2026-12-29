@@ -1,0 +1,674 @@
+namespace gitprofileswitcher
+
+/// Update function for the desktop window; the inline closure in main forwards here so it can
+/// hold host services.
+pub fn gui_on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match move msg {
+        .Edit { field, change } => apply_edit(mut s, field, change)
+        .SelectProfile { id } => {
+            if s.busy {
+                return
+            }
+            let ix = find_profile_index(s.profiles, id)
+            if ix is .Some(i) {
+                let p = s.profiles[i].clone()
+                load_form(mut s, p)
+                s.tab = .Profile
+                s.palette_open = false
+            }
+        }
+        .New => {
+            if s.busy {
+                return
+            }
+            s.creating = true
+            s.selected_id = .None
+            s.tab = .Profile
+            clear_fields(mut s)
+            s.show_advanced = s.settings.advanced_open
+            s.modal = .None
+            s.palette_open = false
+            cmds.focus(name_field_id())
+        }
+        .FocusSearch => {
+            s.tab = .Profile
+            cmds.focus(search_field_id())
+        }
+        .Save => {
+            if s.busy {
+                return
+            }
+            match save_editor(mut s) {
+                .Some(p) => {
+                    s.summary = "Perfil '${p.name}' guardado."
+                    s.summary_tone = .Ok
+                }
+                .None => {}
+            }
+        }
+        .RequestApply => {
+            if s.busy {
+                return
+            }
+            request_apply(mut s)
+        }
+        .OpenReport => {
+            if s.report.has_report {
+                s.modal = .Report
+            }
+        }
+        .ConfirmApply => confirm_apply(mut s)
+        .RequestDelete => request_delete(mut s)
+        .ConfirmDelete => confirm_delete(mut s)
+        .Duplicate => duplicate_action(mut s)
+        .RequestUndo => {
+            if s.busy {
+                return
+            }
+            if s.undo_name.is_some() {
+                s.modal = .ConfirmUndo
+            }
+        }
+        .ConfirmUndo => confirm_undo(mut s)
+        .ImportSystem => import_system_action(mut s)
+        .ExportBackup => export_backup_action(mut s)
+        .ImportBackup => import_backup_action(mut s)
+        .RefreshDrift => refresh_drift(mut s)
+        .CloseModal => s.modal = .None
+        .ToggleAdvanced => s.show_advanced = !s.show_advanced
+        .SetTab { tab } => s.tab = tab
+        .SetTheme { theme } => {
+            s.settings.theme = theme
+            persist_settings(mut s)
+        }
+        .ToggleReduceMotion => {
+            s.settings.reduce_motion = !s.settings.reduce_motion
+            persist_settings(mut s)
+        }
+        .ToggleConfirmApply => {
+            s.settings.confirm_before_apply = !s.settings.confirm_before_apply
+            persist_settings(mut s)
+        }
+        .ToggleAutoImport => {
+            s.settings.auto_import = !s.settings.auto_import
+            persist_settings(mut s)
+        }
+        .ToggleAdvancedOpen => {
+            s.settings.advanced_open = !s.settings.advanced_open
+            s.show_advanced = s.settings.advanced_open
+            persist_settings(mut s)
+        }
+        .RequestResetSettings => {
+            if s.busy {
+                return
+            }
+            s.modal = .ConfirmResetSettings
+        }
+        .ConfirmResetSettings => {
+            s.modal = .None
+            s.settings = AppSettings {}
+            s.show_advanced = false
+            persist_settings(mut s)
+            s.summary = "Ajustes restaurados."
+            s.summary_tone = .Ok
+        }
+        .OpenUrl { url } => {
+            if !open_url(url) {
+                fail_report(mut s, "Abrir enlace", "No se pudo abrir el navegador. Abre manualmente: ${url}")
+            }
+        }
+        .OpenFolder { path } => {
+            if !open_folder(path) {
+                fail_report(mut s, "Abrir carpeta", "No se pudo abrir la carpeta: ${path}")
+            }
+        }
+        .OpenPalette => {
+            if s.busy {
+                return
+            }
+            s.modal = .None
+            s.palette_open = true
+            s.f_palette.set("")
+            cmds.focus(palette_field_id())
+        }
+        .ClosePalette => {
+            s.palette_open = false
+            s.f_palette.set("")
+        }
+        .PalettePick { action, profile_id } => {
+            s.palette_open = false
+            s.f_palette.set("")
+            match action {
+                .SelectProfile => cmds.send(Msg.SelectProfile { id: profile_id })
+                .New => cmds.send(Msg.New)
+                .Save => cmds.send(Msg.Save)
+                .RequestApply => cmds.send(Msg.RequestApply)
+                .ImportSystem => cmds.send(Msg.ImportSystem)
+                .RequestUndo => cmds.send(Msg.RequestUndo)
+                .ExportBackup => cmds.send(Msg.ExportBackup)
+                .ImportBackup => cmds.send(Msg.ImportBackup)
+                .GoSettings => cmds.send(Msg.SetTab { tab: .Settings })
+                .GoAbout => cmds.send(Msg.SetTab { tab: .About })
+                .ToggleTheme => {
+                    let next_theme: str = if s.settings.theme == "tinta" { "cream" } else { "tinta" }
+                    s.settings.theme = next_theme
+                    persist_settings(mut s)
+                }
+            }
+        }
+    }
+}
+
+/// Node id of the name field; must match the keys used in the editor.
+pub fn name_field_id() -> ui.Id {
+    ui.key("root").child("shell").child("body").child("main").child("tab_profile")
+        .child("workspace").child("editor").child("card_account").child("row_account")
+        .child("col_name").child("name")
+}
+
+/// Node id of the sidebar search field; must match the keys used in `draw_sidebar`.
+pub fn search_field_id() -> ui.Id {
+    ui.key("root").child("shell").child("body").child("sidebar").child("side_body").child("search")
+}
+
+/// Node id of the command-palette input.
+pub fn palette_field_id() -> ui.Id {
+    ui.key("root").child("palette").child("palette_center").child("panel").child("palette_input")
+}
+
+priv fn fail_report(mut s: AppState, title: str, message: str) {
+    let lines: Vec<ReportLine> = [ReportLine { status: .Error, name: "Error", message: message.clone() }]
+    s.report = ReportView { title: title.clone(), lines, final_line: "No se pudo completar la acción", ok: false, has_report: true }
+    s.modal = .Report
+    s.summary = "✕ No se pudo completar la acción"
+    s.summary_tone = .Error
+}
+
+priv fn persist_settings(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    match save_settings(config_dir(), s.settings) {
+        .Ok(_) => {}
+        .Err(e) => fail_report(mut s, "Ajustes", e),
+    }
+}
+
+priv fn apply_edit(mut s: AppState, field: EditField, move change: ui.FieldChange) {
+    match field {
+        .Name => {
+            let _ = s.f_name.apply_change(change)
+            s.errors.name = .None
+        }
+        .Gh => {
+            let _ = s.f_gh.apply_change(change)
+        }
+        .GitName => {
+            let _ = s.f_git_name.apply_change(change)
+            s.errors.git_name = .None
+        }
+        .Email => {
+            let _ = s.f_email.apply_change(change)
+            s.errors.email = .None
+        }
+        .Ssh => {
+            let _ = s.f_ssh.apply_change(change)
+            s.errors.ssh = .None
+        }
+        .Signing => {
+            let _ = s.f_signing.apply_change(change)
+            s.errors.signing = .None
+        }
+        .Branch => {
+            let _ = s.f_branch.apply_change(change)
+            s.errors.branch = .None
+        }
+        .Extra => {
+            let _ = s.f_extra.apply_change(change)
+            s.errors.extra = .None
+        }
+        .Search => {
+            let _ = s.f_search.apply_change(change)
+        }
+        .Palette => {
+            let _ = s.f_palette.apply_change(change)
+        }
+    }
+    s.errors.general = .None
+}
+
+priv fn saved_selected(s: AppState) -> Option<Profile> {
+    if s.creating {
+        return .None
+    }
+    match s.selected_id {
+        .Some(id) => match find_profile_index(s.profiles, id) {
+            .Some(ix) => .Some(s.profiles[ix].clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn active_profile(s: AppState) -> Option<Profile> {
+    match s.active_id {
+        .Some(id) => match find_profile_index(s.profiles, id) {
+            .Some(ix) => .Some(s.profiles[ix].clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Refresh the "Ahora" global git values and the drift indicator for the active profile.
+pub fn refresh_drift(mut s: AppState) needs { std.sys.Process } {
+    s.global_name = current_name()
+    s.global_email = current_email()
+    match active_profile(s) {
+        .Some(p) => s.drift_actual = drift(p),
+        .None => s.drift_actual = .None,
+    }
+}
+
+/// Validate, normalize, upsert and save the editor profile. Sets inline errors/summary on failure.
+priv fn save_editor(mut s: AppState) -> Option<Profile> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let raw = draft_profile(s)
+    let errs = form_errors(raw)
+    if has_form_errors(errs) {
+        s.errors = errs
+        s.summary = "Revisa los campos marcados."
+        s.summary_tone = .Error
+        return .None
+    }
+    let with_id = if s.creating || raw.id.is_empty() {
+        Profile { id: new_id(), ..raw }
+    } else {
+        raw
+    }
+    let profile = normalize(with_id)
+    let next: Vec<Profile> = []
+    match find_profile_index(s.profiles, profile.id) {
+        .Some(ix) => {
+            for i in 0..s.profiles.len() {
+                if i == ix {
+                    next.push(profile.clone())
+                } else {
+                    next.push(s.profiles[i].clone())
+                }
+            }
+        }
+        .None => {
+            for p in s.profiles {
+                next.push(p.clone())
+            }
+            next.push(profile.clone())
+        }
+    }
+    match save_profiles(config_dir(), next, s.active_id) {
+        .Ok(_) => {
+            s.profiles = next
+            load_form(mut s, profile)
+            .Some(profile)
+        }
+        .Err(e) => {
+            s.errors.general = .Some(e.clone())
+            s.summary = "No se pudo guardar: ${e}"
+            s.summary_tone = .Error
+            .None
+        }
+    }
+}
+
+priv fn request_apply(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    match save_editor(mut s) {
+        .Some(p) => {
+            s.gh_found = find_gh().is_some()
+            if s.settings.confirm_before_apply {
+                s.preview_items = preview(p, ssh_config_path(), s.gh_found)
+                s.modal = .ConfirmApply
+                s.summary = "Revisa el cambio antes de aplicar."
+                s.summary_tone = .Neutral
+            } else {
+                confirm_apply(mut s)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn confirm_apply(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.busy {
+        return
+    }
+    let profile = match saved_selected(s) {
+        .Some(p) => p,
+        .None => {
+            s.modal = .None
+            return
+        }
+    }
+    s.modal = .None
+    s.busy = true
+    let cfg = config_dir()
+    let opts = ApplyOptions { ssh_config_path: ssh_config_path(), gh_path: find_gh() }
+    let report = apply_profile(cfg, profile, s.active_id.clone(), opts)
+    let lines = report_lines(report.steps)
+    if report.success {
+        match save_profiles(cfg, s.profiles, .Some(profile.id.clone())) {
+            .Ok(_) => s.active_id = .Some(profile.id.clone()),
+            .Err(e) => lines.push(ReportLine { status: .Warning, name: "perfil activo", message: e }),
+        }
+    }
+    s.undo_name = match load_undo(cfg) {
+        .Some(snap) => .Some(snap.profile_name),
+        .None => .None,
+    }
+    refresh_drift(mut s)
+    if report.success {
+        let hhmm = clock_hhmm()
+        s.report = ReportView { title: "Resultado", lines, final_line: "Perfil aplicado", ok: true, has_report: true }
+        s.summary = if hhmm.is_empty() { "✓ Perfil aplicado" } else { "✓ Perfil aplicado · ${hhmm}" }
+        s.summary_tone = .Ok
+    } else {
+        s.report = ReportView { title: "Resultado", lines, final_line: "Aplicación con errores", ok: false, has_report: true }
+        s.summary = "✕ Aplicación con errores"
+        s.summary_tone = .Error
+    }
+    s.modal = .Report
+    s.busy = false
+}
+
+priv fn request_delete(mut s: AppState) {
+    if s.busy {
+        return
+    }
+    match saved_selected(s) {
+        .Some(p) => {
+            s.delete_id = p.id.clone()
+            s.delete_name = p.name.clone()
+            s.modal = .ConfirmDelete
+        }
+        .None => {}
+    }
+}
+
+priv fn confirm_delete(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    if s.busy {
+        return
+    }
+    let id = s.delete_id.clone()
+    let name = s.delete_name.clone()
+    s.modal = .None
+    let next: Vec<Profile> = []
+    for p in s.profiles {
+        if p.id != id {
+            next.push(p.clone())
+        }
+    }
+    let next_active: Option<str> = match s.active_id {
+        .Some(aid) => if aid == id { .None } else { s.active_id.clone() },
+        .None => .None,
+    }
+    match save_profiles(config_dir(), next, next_active) {
+        .Ok(_) => {
+            s.profiles = next
+            s.active_id = next_active
+            // No active profile left means no drift; otherwise the active profile did not change.
+            if s.active_id.is_none() {
+                s.drift_actual = .None
+            }
+            let target: Option<Profile> = match s.active_id {
+                .Some(aid) => match find_profile_index(s.profiles, aid) {
+                    .Some(ix) => .Some(s.profiles[ix].clone()),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let chosen: Option<Profile> = match target {
+                .Some(p) => .Some(p),
+                .None => if s.profiles.len() > 0 { .Some(s.profiles[0].clone()) } else { .None },
+            }
+            match chosen {
+                .Some(p) => load_form(mut s, p),
+                .None => {
+                    s.selected_id = .None
+                    s.creating = false
+                    clear_fields(mut s)
+                    s.show_advanced = s.settings.advanced_open
+                }
+            }
+            s.summary = "Perfil '${name}' eliminado."
+            s.summary_tone = .Ok
+        }
+        .Err(e) => {
+            s.errors.general = .Some(e.clone())
+            s.summary = "No se pudo eliminar: ${e}"
+            s.summary_tone = .Error
+        }
+    }
+}
+
+priv fn duplicate_action(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if s.busy {
+        return
+    }
+    let p = match saved_selected(s) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let copy = duplicate(p, s.profiles)
+    let next: Vec<Profile> = []
+    for x in s.profiles {
+        next.push(x.clone())
+    }
+    next.push(copy.clone())
+    match save_profiles(config_dir(), next, s.active_id) {
+        .Ok(_) => {
+            s.profiles = next
+            load_form(mut s, copy)
+            s.tab = .Profile
+            s.summary = "Perfil duplicado."
+            s.summary_tone = .Ok
+        }
+        .Err(e) => {
+            s.errors.general = .Some(e.clone())
+            s.summary = "No se pudo duplicar: ${e}"
+            s.summary_tone = .Error
+        }
+    }
+}
+
+priv fn reload_selection_after_store(mut s: AppState) {
+    let target: Option<Profile> = match s.selected_id {
+        .Some(id) => match find_profile_index(s.profiles, id) {
+            .Some(ix) => .Some(s.profiles[ix].clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let chosen: Option<Profile> = match target {
+        .Some(p) => .Some(p),
+        .None => active_profile(s),
+    }
+    match chosen {
+        .Some(p) => load_form(mut s, p),
+        .None => {
+            s.selected_id = .None
+            s.creating = false
+            clear_fields(mut s)
+        }
+    }
+}
+
+priv fn confirm_undo(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.busy {
+        return
+    }
+    s.modal = .None
+    s.busy = true
+    let cfg = config_dir()
+    let report = undo(cfg)
+    let lines = report_lines(report.steps)
+    let store_ok = true
+    if report.success {
+        let loaded = load_profiles(cfg)
+        if loaded.error.is_some() {
+            store_ok = false
+            let e = loaded.error ?? ""
+            lines.push(ReportLine { status: .Error, name: "recarga", message: e })
+        } else {
+            s.profiles = loaded.data.profiles.clone()
+            s.active_id = loaded.data.active_profile_id.clone()
+            reload_selection_after_store(mut s)
+        }
+    }
+    s.undo_name = match load_undo(cfg) {
+        .Some(snap) => .Some(snap.profile_name),
+        .None => .None,
+    }
+    refresh_drift(mut s)
+    let ok = report.success && store_ok
+    if ok {
+        s.report = ReportView { title: "Resultado", lines, final_line: "Cambios deshechos", ok: true, has_report: true }
+        s.summary = "↶ Cambios deshechos"
+        s.summary_tone = .Ok
+    } else {
+        s.report = ReportView { title: "Resultado", lines, final_line: "No se pudo deshacer", ok: false, has_report: true }
+        s.summary = "✕ No se pudo deshacer"
+        s.summary_tone = .Error
+    }
+    s.modal = .Report
+    s.busy = false
+}
+
+priv fn import_system_action(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if s.busy {
+        return
+    }
+    let cfg = config_dir()
+    let scan = scan_system()
+    s.gh_accounts = scan.gh_accounts.clone()
+    let before = s.profiles.len()
+    let merged = merge(s.profiles, scan.profiles.clone())
+    let added = merged.len() - before
+    let lines: Vec<ReportLine> = []
+    if added > 0 {
+        lines.push(ReportLine { status: .Ok, name: "Importar", message: plural_imported(added) })
+    } else {
+        lines.push(ReportLine { status: .Warning, name: "Importar", message: "No se encontraron perfiles nuevos" })
+    }
+    for note in move scan.notes {
+        lines.push(ReportLine { status: .Warning, name: "Nota", message: note })
+    }
+    let saved = true
+    if added > 0 {
+        match save_profiles(cfg, merged, s.active_id) {
+            .Ok(_) => {
+                s.profiles = merged
+                let first = s.profiles[before].clone()
+                load_form(mut s, first)
+                s.tab = .Profile
+            }
+            .Err(e) => {
+                saved = false
+                lines.push(ReportLine { status: .Error, name: "guardar", message: e })
+            }
+        }
+    }
+    let ok = added > 0 && saved
+    if ok {
+        s.report = ReportView { title: "Importar del sistema", lines, final_line: "Perfiles importados", ok: true, has_report: true }
+        s.summary = "✓ ${plural_imported(added)}"
+        s.summary_tone = .Ok
+    } else if added == 0 {
+        s.report = ReportView { title: "Importar del sistema", lines, final_line: "Sin perfiles nuevos", ok: false, has_report: true }
+        s.summary = "Sin perfiles nuevos"
+        s.summary_tone = .Warn
+    } else {
+        s.report = ReportView { title: "Importar del sistema", lines, final_line: "No se pudo importar", ok: false, has_report: true }
+        s.summary = "✕ No se pudo importar"
+        s.summary_tone = .Error
+    }
+    s.modal = .Report
+}
+
+priv fn export_backup_action(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    if s.busy {
+        return
+    }
+    let cfg = config_dir()
+    let lines: Vec<ReportLine> = []
+    let ok = true
+    match export_backup(cfg, s.profiles, s.active_id) {
+        .Ok(_) => {
+            lines.push(ReportLine { status: .Ok, name: "Exportar", message: "Respaldo exportado en ${backup_path(cfg)}" })
+        }
+        .Err(e) => {
+            ok = false
+            lines.push(ReportLine { status: .Error, name: "Exportar", message: e })
+        }
+    }
+    if ok {
+        s.report = ReportView { title: "Respaldo", lines, final_line: "Respaldo exportado", ok: true, has_report: true }
+        s.summary = "✓ Respaldo exportado"
+        s.summary_tone = .Ok
+    } else {
+        s.report = ReportView { title: "Respaldo", lines, final_line: "No se pudo exportar", ok: false, has_report: true }
+        s.summary = "✕ No se pudo exportar el respaldo"
+        s.summary_tone = .Error
+    }
+    s.modal = .Report
+}
+
+priv fn import_backup_action(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if s.busy {
+        return
+    }
+    let cfg = config_dir()
+    let lines: Vec<ReportLine> = []
+    let rb = read_backup(cfg)
+    if rb.error.is_some() {
+        let e = rb.error ?? ""
+        lines.push(ReportLine { status: .Error, name: "Importar", message: e })
+        s.report = ReportView { title: "Importar respaldo", lines, final_line: "No se pudo importar el respaldo", ok: false, has_report: true }
+        s.summary = "✕ No se pudo importar el respaldo"
+        s.summary_tone = .Error
+        s.modal = .Report
+        return
+    }
+    let before = s.profiles.len()
+    let merged = merge_profiles(s.profiles, rb.data.profiles.clone())
+    let added = merged.len() - before
+    if added > 0 {
+        lines.push(ReportLine { status: .Ok, name: "Importar", message: "${plural_imported(added)} del respaldo" })
+    } else {
+        lines.push(ReportLine { status: .Warning, name: "Importar", message: "Sin perfiles nuevos" })
+    }
+    let saved = true
+    if added > 0 {
+        match save_profiles(cfg, merged, s.active_id) {
+            .Ok(_) => {
+                s.profiles = merged
+                let first = s.profiles[before].clone()
+                load_form(mut s, first)
+                s.tab = .Profile
+            }
+            .Err(e) => {
+                saved = false
+                lines.push(ReportLine { status: .Error, name: "guardar", message: e })
+            }
+        }
+    }
+    let ok = added > 0 && saved
+    if ok {
+        s.report = ReportView { title: "Importar respaldo", lines, final_line: "Perfiles importados del respaldo", ok: true, has_report: true }
+        s.summary = "✓ ${plural_imported(added)} del respaldo"
+        s.summary_tone = .Ok
+    } else if added == 0 {
+        s.report = ReportView { title: "Importar respaldo", lines, final_line: "Sin perfiles nuevos", ok: false, has_report: true }
+        s.summary = "Sin perfiles nuevos en el respaldo"
+        s.summary_tone = .Warn
+    } else {
+        s.report = ReportView { title: "Importar respaldo", lines, final_line: "No se pudo importar", ok: false, has_report: true }
+        s.summary = "✕ No se pudo importar el respaldo"
+        s.summary_tone = .Error
+    }
+    s.modal = .Report
+}

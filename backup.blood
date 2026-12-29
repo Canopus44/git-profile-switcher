@@ -1,0 +1,26 @@
+namespace gitprofileswitcher
+
+/// Write the current store JSON (same shape as profiles.json) atomically to profiles.backup.json.
+pub fn export_backup(config_dir: str, profiles: [Profile], active_id: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let json = serialize_store(profiles, active_id)
+    std.sys.Fs.make_dir_all(config_dir) catch {
+        e => return .Err("No se pudo crear la carpeta ${config_dir}: ${e}"),
+    }
+    std.sys.write_text(backup_path(config_dir), json) catch {
+        e => return .Err("No se pudo guardar ${BACKUP_FILE}: ${e}"),
+    }
+    .Ok(())
+}
+
+/// Read and decode profiles.backup.json; missing or corrupt → empty data with a Spanish error.
+pub fn read_backup(config_dir: str) -> LoadResult needs { std.sys.Fs } {
+    let path = backup_path(config_dir)
+    let exists = match exists_result(path) {
+        .Ok(v) => v,
+        .Err(m) => return LoadResult { data: ProfilesFile {}, error: .Some("No se pudo leer ${BACKUP_FILE}: ${m}.") },
+    }
+    if !exists {
+        return LoadResult { data: ProfilesFile {}, error: .Some("No se encontro ${BACKUP_FILE}.") }
+    }
+    read_store_file(path, BACKUP_FILE)
+}

@@ -1,0 +1,121 @@
+namespace gitprofileswitcher
+
+pub const FOLDER_NAME: str = "GitProfileSwitcher"
+pub const PROFILES_FILE: str = "profiles.json"
+pub const UNDO_FILE: str = "undo.json"
+pub const BACKUP_FILE: str = "profiles.backup.json"
+
+/// Result of reading a profiles document: `data` is empty on failure and `error` is Spanish.
+pub struct LoadResult {
+    pub data: ProfilesFile
+    pub error: Option<str>
+}
+
+/// `%USERPROFILE%` (fallback `HOME`), the home used for `.gitconfig`, `.ssh` and gh hosts.
+pub fn home_dir() -> str needs { std.sys.Env } {
+    let up = std.sys.Env.var("USERPROFILE") ?? ""
+    if !up.trim().is_empty() {
+        return up
+    }
+    std.sys.Env.var("HOME") ?? ""
+}
+
+/// Windows: `%APPDATA%\GitProfileSwitcher` (fallback `%USERPROFILE%\AppData\Roaming\GitProfileSwitcher`).
+pub fn config_dir() -> str needs { std.sys.Env } {
+    let home = home_dir()
+    if std.os.target() is .Windows {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        if !appdata.trim().is_empty() {
+            return std.path.join(appdata, FOLDER_NAME)
+        }
+        return std.path.join(std.path.join(std.path.join(home, "AppData"), "Roaming"), FOLDER_NAME)
+    }
+    if std.os.target() is .MacOs {
+        return std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), FOLDER_NAME)
+    }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let base = if xdg.trim().is_empty() { std.path.join(home, ".config") } else { xdg }
+    std.path.join(base, FOLDER_NAME)
+}
+
+pub fn profiles_path(config_dir: str) -> str { std.path.join(config_dir, PROFILES_FILE) }
+pub fn undo_path(config_dir: str) -> str { std.path.join(config_dir, UNDO_FILE) }
+pub fn backup_path(config_dir: str) -> str { std.path.join(config_dir, BACKUP_FILE) }
+
+/// `<USERPROFILE>/.ssh/config`.
+pub fn ssh_config_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(home_dir(), ".ssh"), "config")
+}
+
+/// Windows: `%APPDATA%\GitHub CLI\hosts.yml` (fallback `<home>/.config/gh/hosts.yml`).
+pub fn gh_hosts_path() -> str needs { std.sys.Env } {
+    let home = home_dir()
+    if std.os.target() is .Windows {
+        let appdata = std.sys.Env.var("APPDATA") ?? ""
+        if !appdata.trim().is_empty() {
+            return std.path.join(std.path.join(appdata, "GitHub CLI"), "hosts.yml")
+        }
+    }
+    std.path.join(std.path.join(std.path.join(home, ".config"), "gh"), "hosts.yml")
+}
+
+/// Existing profiles.json file text, or a Spanish error. Missing file → empty store, no error.
+pub fn read_store_file(path: str, label: str) -> LoadResult needs { std.sys.Fs } {
+    let exists = match exists_result(path) {
+        .Ok(v) => v,
+        .Err(m) => return LoadResult { data: ProfilesFile {}, error: .Some("No se pudo leer ${label}: ${m}.") },
+    }
+    if !exists {
+        return LoadResult { data: ProfilesFile {}, error: .None }
+    }
+    let text = match read_text_result(path) {
+        .Ok(t) => t,
+        .Err(m) => return LoadResult { data: ProfilesFile {}, error: .Some("No se pudo leer ${label}: ${m}.") },
+    }
+    if text.trim().is_empty() {
+        return LoadResult { data: ProfilesFile {}, error: .Some("${label} esta vacio o no tiene el formato esperado.") }
+    }
+    let decoded = std.json.decode<ProfilesFile>(text) catch {
+        std.json.Bad { .. } => return LoadResult { data: ProfilesFile {}, error: .Some("No se pudo leer ${label}: formato JSON invalido.") },
+    }
+    LoadResult { data: decoded, error: .None }
+}
+
+pub fn load_profiles(config_dir: str) -> LoadResult needs { std.sys.Fs } {
+    read_store_file(profiles_path(config_dir), PROFILES_FILE)
+}
+
+/// Serialized profiles.json text (normalized, pretty-printed, UTF-8).
+pub fn serialize_store(profiles: [Profile], active_id: Option<str>) -> str {
+    let normalized: Vec<Profile> = []
+    for p in profiles {
+        normalized.push(normalize(p.clone()))
+    }
+    let file = ProfilesFile { active_profile_id: active_id.clone(), profiles: normalized }
+    std.json.encode_pretty(file)
+}
+
+/// Atomic save through a sibling temp file + rename; creates the config dir if missing.
+pub fn save_profiles(config_dir: str, profiles: [Profile], active_id: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let json = serialize_store(profiles, active_id)
+    std.sys.Fs.make_dir_all(config_dir) catch {
+        e => return .Err("No se pudo crear la carpeta ${config_dir}: ${e}"),
+    }
+    std.sys.write_text(profiles_path(config_dir), json) catch {
+        e => return .Err("No se pudo guardar ${PROFILES_FILE}: ${e}"),
+    }
+    .Ok(())
+}
+
+priv fn exists_result(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let found = std.sys.Fs.exists(path) catch { e => return .Err("${e}") }
+    .Ok(found)
+}
+
+priv fn read_text_result(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("no se pudo acceder al archivo"),
+        std.Malformed { .. } => return .Err("el archivo no es UTF-8 valido"),
+    }
+    .Ok(text)
+}

@@ -1,0 +1,1720 @@
+namespace gitprofileswitcher
+
+/// Visual weight of a custom button.
+@derive(Copy, Eq)
+pub enum BtnKind {
+    Primary
+    Secondary
+    Ghost
+    GhostCard
+    GhostDanger
+    Danger
+}
+
+// ---------------------------------------------------------------- palette helpers
+
+priv fn over(a: ui.Color, b: ui.Color, alpha: f32) -> ui.Color {
+    ui.Color.over_srgb(a, b, alpha)
+}
+
+// ---------------------------------------------------------------- primitives
+
+priv fn btn_palette(pal: Palette, kind: BtnKind) -> (ui.Color, ui.Color, ui.Color, ui.Color, Option<ui.Color>, f32) {
+    match kind {
+        .Primary => (pal.accent_strong, pal.accent_hover, pal.accent_pressed, pal.on_accent, .None, 0.0),
+        .Secondary => (
+            pal.surface,
+            over(pal.surface, pal.ink, 0.05),
+            over(pal.surface, pal.ink, 0.10),
+            pal.ink,
+            .Some(pal.hairline_strong),
+            1.0,
+        ),
+        .Ghost => (
+            ui.Color.clear(),
+            pal.ink.with_alpha(0.06),
+            pal.ink.with_alpha(0.11),
+            pal.ink,
+            .None,
+            0.0,
+        ),
+        .GhostCard => (
+            pal.surface,
+            over(pal.surface, pal.ink, 0.05),
+            over(pal.surface, pal.ink, 0.10),
+            pal.ink,
+            .Some(pal.hairline),
+            1.0,
+        ),
+        .GhostDanger => (
+            ui.Color.clear(),
+            pal.danger_bg,
+            over(pal.danger_bg, pal.danger, 0.14),
+            pal.danger,
+            .None,
+            0.0,
+        ),
+        .Danger => {
+            let fg = if pal.dark { pal.on_accent } else { pal.on_color }
+            (
+                pal.danger,
+                over(pal.danger, pal.on_color, 0.12),
+                over(pal.danger, ui.Color.from_rgb(0x000000, 1.0), 0.12),
+                fg,
+                .None,
+                0.0,
+            )
+        }
+    }
+}
+
+/// Custom button with immediate hover/press feedback (kept calm when motion is disabled).
+priv fn draw_button(mut v: ui.View<Msg>, pal: Palette, key: str, label: str, kind: BtnKind, disabled: bool, w: ui.Sizing, h: f32, font_pt: f32, pad_x: f32, anim: bool, move msg: Msg) {
+    let (bg, hover, pressed, fg, bord, border_w) = btn_palette(pal, kind)
+    let font = ui.Font.aligned(font_pt, ui.FACE_MEDIUM, .Center)
+    let pad_y = (h - font_pt * 1.35) * 0.5
+    let pad_top = if pad_y < 0.0 { 0.0 } else { pad_y }
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            bg: .Some(bg)
+            border_w: border_w
+            border: bord
+            radius: 10.0
+            pad: ui.Insets.xy(pad_x, pad_top)
+            opacity: 0.42
+            font: font
+        })
+        v.row(key, ui.Box { style: st, w: w, h: .Fixed { pt: h }, align: .Center, justify: .Center }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            let label_st = v.style(ui.Style { font: font, color: .Some(fg) })
+            v.text_box("label", label, .Hug, .Hug, label_st)
+        })
+        return
+    }
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        color: .Some(fg)
+        border_w: border_w
+        border: bord
+        radius: 10.0
+        pad: ui.Insets.xy(pad_x, pad_top)
+        font: font
+        focus_for: id
+        animate: anim
+    })
+    v.button_box(key, label, w, .Fixed { pt: h }, st, move msg)
+}
+
+/// Styled single-line text field; danger border when `error` is set.
+priv fn draw_input(mut v: ui.View<Msg>, pal: Palette, anim: bool, key: str, hint: str, f: ui.TextField, error: Option<str>, send: |move ui.FieldChange| -> Msg) {
+    let id = v.scope_id().child(key)
+    let border_col: ui.Color = match error {
+        .Some(_) => pal.danger,
+        .None => pal.hairline_strong,
+    }
+    let hover_col = match error {
+        .Some(_) => pal.danger,
+        .None => pal.ink3,
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        hover_bg: .Some(pal.surface)
+        color: .Some(pal.ink)
+        border_w: 1.0
+        border: .Some(border_col)
+        hover_border: .Some(hover_col)
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 9.0)
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+        focus_for: id
+        animate: anim
+    })
+    v.text_field(key, hint, f, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: st }, send)
+}
+
+priv fn section_label(mut v: ui.View<Msg>, pal: Palette, key: str, text: str) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(pal.ink3)
+        pad: ui.Insets { left: 14.0, bottom: 0.0 }
+    })
+    v.text(key, text, st)
+}
+
+priv fn card_style(pal: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.hairline)
+        radius: 17.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 18.0
+        shadow_dy: 6.0
+        shadow_alpha: pal.shadow_alpha
+    }
+}
+
+priv fn flat_card_style(pal: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.hairline)
+        radius: 17.0
+        pad: ui.Insets.xy(12.0, 5.0)
+    }
+}
+
+priv fn hairline_bar(mut v: ui.View<Msg>, pal: Palette, key: str) {
+    let st = v.style(ui.Style { bg: .Some(pal.hairline) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, w: .Fill, style: st })
+}
+
+priv fn card_title(mut v: ui.View<Msg>, pal: Palette, dot_col: ui.Color, text: str) {
+    v.row("title_row", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+        let dot = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+        v.row("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot }, |mut v| {
+            v.decorative()
+        })
+        let ts = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink2) })
+        v.text("caption", text, ts)
+    })
+}
+
+priv fn draw_caption(mut v: ui.View<Msg>, pal: Palette, key: str, text: str) {
+    let st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn draw_field_error(mut v: ui.View<Msg>, pal: Palette, text: str) {
+    let st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(pal.danger) })
+    v.text_box("error", text, .Fill, .Hug, st)
+}
+
+/// Rounded gradient avatar tile with centered initials.
+priv fn draw_avatar(mut v: ui.View<Msg>, key: str, seed_name: str, label: str, size_pt: f32, radius: f32, font_pt: f32, pal: Palette) {
+    let pc = profile_color(seed_name)
+    let from = over(pc, ui.Color.from_rgb(0x000000, 1.0), 0.08)
+    let to = over(pc, ui.Color.from_rgb(0x000000, 1.0), 0.32)
+    let st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: from, to: to, vertical: true, rim_alpha: 0.0 })
+        radius: radius
+        clip_children: true
+    })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: size_pt }, h: .Fixed { pt: size_pt }, align: .Center }, |mut v| {
+        v.decorative()
+        let ts = v.style(ui.Style { font: ui.Font.aligned(font_pt, ui.FACE_BOLD, .Center), color: .Some(pal.on_color) })
+        v.text_box("ini", label, .Fill, .Hug, ts)
+    })
+}
+
+priv fn draw_active_pill(mut v: ui.View<Msg>, pal: Palette, label: str) {
+    let st = v.style(ui.Style { bg: .Some(pal.good_bg), corners: .Capsule, pad: ui.Insets.xy(7.0, 3.0) })
+    v.row("active_pill", ui.Box { h: .Hug, w: .Hug, gap: 5.0, align: .Center, style: st }, |mut v| {
+        v.decorative()
+        let dot = v.style(ui.Style { bg: .Some(pal.good), corners: .Circle })
+        v.row("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot }, |mut v| {
+            v.decorative()
+        })
+        let ts = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(pal.good) })
+        v.text("txt", label, ts)
+    })
+}
+
+/// Capability / info chip: soft identity tint, colored dot, ink text (text carries the meaning too).
+priv fn draw_chip(mut v: ui.View<Msg>, key: str, text: str, tint: ui.Color, dot_col: ui.Color, pal: Palette, mono: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(over(pal.surface, tint, 0.16))
+        corners: .Capsule
+        pad: ui.Insets.xy(8.0, 3.5)
+    })
+    v.row(key, ui.Box { h: .Hug, w: .Hug, gap: 5.0, align: .Center, style: st }, |mut v| {
+        let dot = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+        v.row("dot", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot }, |mut v| {
+            v.decorative()
+        })
+        let pt: f32 = if mono { 10.5 } else { 11.0 }
+        let ts = v.style(ui.Style { font: ui.Font.sized(pt, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+        v.text("txt", text, ts)
+    })
+}
+
+// ---------------------------------------------------------------- root
+
+/// Draw the whole window: top bar, sidebar, main tabs, modal and palette overlays.
+pub fn gui_draw(s: AppState, mut v: ui.View<Msg>) {
+    let pal = theme(s.settings)
+    let anim = !s.settings.reduce_motion
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg) })
+    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        v.col("shell", ui.Box { h: .Fill, w: .Fill, gap: 0.0, style: v.style(ui.Style { bg: .Some(pal.bg) }) }) { mut v =>
+            v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .New)
+            v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+            v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .RequestApply)
+            v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
+            v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenPalette)
+            v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .SetTab { tab: .Settings })
+            draw_topbar(s, mut v, pal, anim)
+            hairline_bar(mut v, pal, "top_hairline")
+            v.row("body", ui.Box { h: .Fill, w: .Fill, gap: 0.0 }, |mut v| {
+                draw_sidebar(s, mut v, pal, anim)
+                draw_main(s, mut v, pal, anim)
+            })
+        }
+        draw_modal(s, mut v, pal, anim)
+        draw_palette(s, mut v, pal, anim)
+    }
+}
+
+// ---------------------------------------------------------------- top bar
+
+priv fn active_display(s: AppState) -> Option<Profile> {
+    match s.active_id {
+        .Some(id) => match find_profile_index(s.profiles, id) {
+            .Some(ix) => .Some(s.profiles[ix].clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn draw_topbar(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        pad: ui.Insets { left: 24.0, top: 12.0, right: 24.0, bottom: 12.0 }
+    })
+    v.row("topbar", ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Center, style: st }, |mut v| {
+        let tile = v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: pal.accent_strong, to: pal.accent_hover, vertical: true, rim_alpha: 0.0 })
+            radius: 11.0
+            clip_children: true
+        })
+        v.row("brand_tile", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, style: tile }, |mut v| {
+            v.decorative()
+            let ts = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_BOLD, .Center), color: .Some(pal.on_color) })
+            v.text_box("gp", "GP", .Fill, .Hug, ts)
+        })
+        v.col("brand_text", ui.Box { h: .Hug, w: .Hug, gap: 0.0 }, |mut v| {
+            let t1 = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+            v.text("name", "Git Profile Switcher", t1)
+            let t2 = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+            v.text("sub", "Identidades de Git para Windows", t2)
+        })
+        v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+        if s.drift_actual is .Some(_) {
+            let pid = v.scope_id().child("drift_pill")
+            let pst = v.style(ui.Style {
+                bg: .Some(pal.warn_bg)
+                hover_bg: .Some(over(pal.warn_bg, pal.warn, 0.10))
+                pressed_bg: .Some(over(pal.warn_bg, pal.warn, 0.18))
+                corners: .Capsule
+                pad: ui.Insets.xy(12.0, 6.0)
+                focus_for: pid
+                animate: anim
+            })
+            v.row("drift_pill", ui.Box { h: .Hug, w: .Hug, gap: 7.0, align: .Center, style: pst }, |mut v| {
+                v.on_click(.RefreshDrift)
+                v.describe(ui.SELECTABLE, "")
+                v.describe_click_label("Desincronizado. Actualizar estado")
+                let dot = v.style(ui.Style { bg: .Some(pal.warn), corners: .Circle })
+                v.row("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot }, |mut v| {
+                    v.decorative()
+                })
+                let wt = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(pal.warn) })
+                v.text("txt", "Desincronizado", wt)
+            })
+        } else {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(pal.surface2)
+                border_w: 1.0
+                border: .Some(pal.hairline)
+                corners: .Capsule
+                pad: ui.Insets.xy(12.0, 6.0)
+            })
+            v.row("status_pill", ui.Box { h: .Hug, w: .Hug, gap: 7.0, align: .Center, style: pill_st }, |mut v| {
+                v.decorative()
+                match active_display(s) {
+                    .Some(p) => {
+                        let pc = profile_color(p.name)
+                        let dot = v.style(ui.Style { bg: .Some(pc), corners: .Circle })
+                        v.row("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot }, |mut v| {
+                            v.decorative()
+                        })
+                        let ts = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+                        v.text("txt", elide(p.name, 20), ts)
+                    }
+                    .None => {
+                        let dot = v.style(ui.Style { bg: .Some(pal.ink3), corners: .Circle })
+                        v.row("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot }, |mut v| {
+                            v.decorative()
+                        })
+                        let ts = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                        v.text("txt", "Sin perfil activo", ts)
+                    }
+                }
+            })
+        }
+        draw_button(mut v, pal, "settings_btn", "⚙  Ajustes", .GhostCard, false, .Hug, 32.0, 12.5, 12.0, anim, .SetTab { tab: .Settings })
+    })
+}
+
+// ---------------------------------------------------------------- sidebar
+
+priv fn draw_wallet_row(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool, n: u64, ix: u64) {
+    let p = s.profiles[ix]
+    let row_key = "row-${n}"
+    let row_id = v.scope_id().child(row_key)
+    let is_sel: bool = !s.creating && match s.selected_id {
+        .Some(id) => id == p.id,
+        .None => false,
+    }
+    let is_active: bool = match s.active_id {
+        .Some(id) => id == p.id,
+        .None => false,
+    }
+    let pc = profile_color(p.name)
+    let st = ui.Style {
+        radius: 14.0
+        pad: ui.Insets.xy(10.0, 10.0)
+        focus_for: row_id
+        border_w: 1.0
+        animate: anim
+        shadow_blur: 10.0
+        shadow_dy: 3.0
+        shadow_alpha: pal.shadow_alpha * 0.5
+    }
+    if is_sel || is_active {
+        let a: f32 = if is_sel { 0.24 } else { 0.14 }
+        st.gradient = .Some(ui.Gradient { from: over(pal.surface, pc, a), to: pal.surface, vertical: false, rim_alpha: 0.0 })
+        st.border = .Some(if is_sel { pc.with_alpha(0.78) } else { pc.with_alpha(0.36) })
+        st.hover_border = .Some(pc.with_alpha(0.66))
+        st.pressed_border = .Some(pc.with_alpha(0.90))
+    } else {
+        st.bg = .Some(pal.surface)
+        st.hover_bg = .Some(over(pal.surface, pal.ink, 0.045))
+        st.pressed_bg = .Some(over(pal.surface, pal.ink, 0.09))
+        st.border = .Some(pal.hairline)
+        st.hover_border = .Some(pal.hairline_strong)
+    }
+    let style_id = v.style(st)
+    let name_max: u64 = if is_active { 15 } else { 22 }
+    let email_max: u64 = if is_active { 20 } else { 30 }
+    let has_ssh = opt_has(p.ssh_key_path)
+    let has_gh = opt_has(p.gh_account)
+    let has_gpg = opt_has(p.signing_key)
+    v.row(row_key, ui.Box { style: style_id, h: .Fixed { pt: 78.0 }, w: .Fill, gap: 10.0, align: .Center }, |mut v| {
+        v.on_click(.SelectProfile { id: p.id.clone() })
+        v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.describe_click_label("Seleccionar perfil ${p.name}")
+        draw_avatar(mut v, "avatar", p.name, initials(p.name), 34.0, 10.0, 12.0, pal)
+        v.col("info", ui.Box { h: .Hug, w: .Fill, gap: 3.0 }, |mut v| {
+            v.row("top", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                let ns = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+                v.text_box("name", elide(p.name, name_max), .Fill, .Hug, ns)
+                if is_active {
+                    draw_active_pill(mut v, pal, "Activo")
+                }
+            })
+            let es = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+            v.text_box("email", elide(p.user_email, email_max), .Fill, .Hug, es)
+            if has_ssh || has_gh || has_gpg {
+                v.row("chips", ui.Box { h: .Hug, w: .Fill, gap: 4.0, align: .Center }, |mut v| {
+                    if has_ssh { draw_chip(mut v, "c_ssh", "SSH", pc, pc, pal, true) }
+                    if has_gh { draw_chip(mut v, "c_gh", "GH", pc, pc, pal, true) }
+                    if has_gpg { draw_chip(mut v, "c_gpg", "GPG", pc, pc, pal, true) }
+                })
+            }
+        })
+    })
+}
+
+priv fn draw_side_actions(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    v.col("side_actions", ui.Box { h: .Hug, w: .Fill, gap: 8.0 }, |mut v| {
+        draw_button(mut v, pal, "import_btn", "Importar del sistema", .Secondary, s.busy, .Fill, 36.0, 13.0, 12.0, anim, .ImportSystem)
+        match s.undo_name {
+            .Some(name) => {
+                let label = "↶  Deshacer: ${elide(name, 16)}"
+                draw_button(mut v, pal, "undo_btn", label, .GhostCard, s.busy, .Fill, 34.0, 12.5, 12.0, anim, .RequestUndo)
+            }
+            .None => {
+                let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
+                v.row("no_undo", ui.Box { h: .Hug, w: .Fill, style: st }, |mut v| {
+                    let ts = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(pal.ink3) })
+                    v.text("txt", "Sin cambios para deshacer", ts)
+                })
+            }
+        }
+        hairline_bar(mut v, pal, "actions_line")
+        v.row("backup_row", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+            draw_button(mut v, pal, "export_btn", "Exportar respaldo", .Ghost, s.busy, .Fill, 30.0, 12.0, 6.0, anim, .ExportBackup)
+            draw_button(mut v, pal, "import_bk_btn", "Importar respaldo", .Ghost, s.busy, .Fill, 30.0, 12.0, 6.0, anim, .ImportBackup)
+        })
+    })
+}
+
+/// Subtle kbd pill that opens the command palette (same action as Ctrl+K).
+priv fn draw_palette_pill(mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let id = v.scope_id().child("palette_btn")
+    let st = v.style(ui.Style {
+        bg: .Some(pal.surface2)
+        hover_bg: .Some(over(pal.surface2, pal.ink, 0.07))
+        pressed_bg: .Some(over(pal.surface2, pal.ink, 0.13))
+        color: .Some(pal.ink2)
+        border_w: 1.0
+        border: .Some(pal.hairline_strong)
+        radius: 8.0
+        pad: ui.Insets.xy(7.0, 4.5)
+        font: ui.Font.aligned(10.5, ui.FACE_MONO, .Center)
+        focus_for: id
+        animate: anim
+    })
+    v.button_box("palette_btn", "Ctrl K", .Hug, .Fixed { pt: 24.0 }, st, .OpenPalette)
+    v.describe_click_label("Abrir paleta de comandos")
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    v.row("sidebar", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, gap: 0.0 }) { mut v =>
+        let body_st = v.style(ui.Style {
+            bg: .Some(pal.sidebar)
+            pad: ui.Insets { left: 16.0, top: 16.0, right: 16.0, bottom: 14.0 }
+        })
+        v.col("side_body", ui.Box { h: .Fill, w: .Fill, gap: 12.0, style: body_st }) { mut v =>
+            draw_input(mut v, pal, anim, "search", "Buscar perfiles", s.f_search, .None, |move c| Msg.Edit { field: .Search, change: move c })
+            v.row("list_head", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }, |mut v| {
+                let filtered = filter_profiles(s.profiles, s.f_search.value)
+                let cap_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink3) })
+                v.text("cap", "PERFILES", cap_st)
+                let cnt_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(pal.ink3) })
+                v.text("count", "${filtered.len()}", cnt_st)
+                v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+                draw_palette_pill(mut v, pal, anim)
+                let bid = v.scope_id().child("new_btn")
+                let bst = v.style(ui.Style {
+                    bg: .Some(pal.accent_strong)
+                    hover_bg: .Some(pal.accent_hover)
+                    pressed_bg: .Some(pal.accent_pressed)
+                    color: .Some(pal.on_accent)
+                    corners: .Circle
+                    font: ui.Font.aligned(17.0, ui.FACE_MEDIUM, .Center)
+                    focus_for: bid
+                    animate: anim
+                })
+                v.button_box("new_btn", "+", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, bst, .New)
+                v.describe_click_label("Nuevo perfil")
+            })
+            v.scroll("profiles", ui.Box { h: .Fill, w: .Fill, gap: 8.0 }, |mut v| {
+                let filtered = filter_profiles(s.profiles, s.f_search.value)
+                if filtered.len() == 0 {
+                    let empty_txt: str = if s.profiles.len() == 0 {
+                        "Sin perfiles todavía"
+                    } else {
+                        "Ningún perfil coincide con la búsqueda."
+                    }
+                    let st = v.style(ui.Style {
+                        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                        color: .Some(pal.ink2)
+                        pad: ui.Insets.xy(6.0, 10.0)
+                    })
+                    v.text_box("empty_list", empty_txt, .Fill, .Hug, st)
+                }
+                for n in 0..filtered.len() {
+                    draw_wallet_row(s, mut v, pal, anim, n, filtered[n])
+                }
+            })
+            draw_side_actions(s, mut v, pal, anim)
+        }
+        let hair_st = v.style(ui.Style { bg: .Some(pal.hairline) })
+        v.rect("side_hairline", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: hair_st })
+    }
+}
+
+// ---------------------------------------------------------------- main / tabs
+
+priv fn tab_button(mut v: ui.View<Msg>, pal: Palette, anim: bool, key: str, label: str, selected: bool, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let font = ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+    let st = if selected {
+        ui.Style {
+            bg: .Some(pal.surface)
+            color: .Some(pal.ink)
+            radius: 10.0
+            pad: ui.Insets.xy(20.0, 7.0)
+            font: font
+            focus_for: id
+            animate: anim
+            shadow_blur: 6.0
+            shadow_dy: 2.0
+            shadow_alpha: 0.10
+            border_w: 1.0
+            border: .Some(pal.hairline)
+        }
+    } else {
+        ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(over(pal.surface3, pal.ink, 0.06))
+            pressed_bg: .Some(over(pal.surface3, pal.ink, 0.11))
+            color: .Some(pal.ink2)
+            radius: 10.0
+            pad: ui.Insets.xy(20.0, 7.0)
+            font: font
+            focus_for: id
+            animate: anim
+        }
+    }
+    v.button_box(key, label, .Hug, .Fixed { pt: 32.0 }, v.style(st), move msg)
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn draw_tabs(mut v: ui.View<Msg>, pal: Palette, anim: bool, tab: Tab) {
+    let outer = v.style(ui.Style {
+        bg: .Some(pal.surface3)
+        radius: 13.0
+        pad: ui.Insets.xy(3.0, 3.0)
+    })
+    v.row("tab_bar", ui.Box { h: .Hug, w: .Hug, gap: 2.0, style: outer }, |mut v| {
+        v.decorative()
+        tab_button(mut v, pal, anim, "tab_profile", "Perfil", tab is .Profile, .SetTab { tab: .Profile })
+        tab_button(mut v, pal, anim, "tab_settings", "Ajustes", tab is .Settings, .SetTab { tab: .Settings })
+        tab_button(mut v, pal, anim, "tab_about", "Acerca", tab is .About, .SetTab { tab: .About })
+    })
+}
+
+priv fn draw_main(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    v.col("main", ui.Box { h: .Fill, w: .Fill, gap: 0.0, style: v.style(ui.Style { bg: .Some(pal.bg) }) }, |mut v| {
+        v.row("tabs", ui.Box { h: .Hug, w: .Fill, align: .Center, justify: .Center, pad: ui.Insets { top: 14.0, bottom: 8.0 } }, |mut v| {
+            draw_tabs(mut v, pal, anim, s.tab)
+        })
+        match s.tab {
+            .Profile => draw_profile_tab(s, mut v, pal, anim)
+            .Settings => draw_settings_tab(s, mut v, pal, anim)
+            .About => draw_about_tab(s, mut v, pal, anim)
+        }
+    })
+}
+
+// ---------------------------------------------------------------- profile tab
+
+priv fn draw_identity_pass(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let creating = s.creating
+    let sel = saved_selected(s)
+    let seed: str = if creating {
+        "Nuevo perfil"
+    } else {
+        match sel {
+            .Some(p) => p.name.clone(),
+            .None => "Perfil",
+        }
+    }
+    let pc = if creating || sel.is_none() { pal.accent } else { profile_color(seed) }
+    let from = over(pal.surface, pc, if creating || sel.is_none() { 0.10 } else { 0.22 })
+    let pass_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: from, to: pal.surface, vertical: false, rim_alpha: 0.0 })
+        border_w: 1.0
+        border: .Some(pc.with_alpha(if creating || sel.is_none() { 0.22 } else { 0.42 }))
+        radius: 18.0
+        pad: ui.Insets.all(18.0)
+        shadow_blur: 24.0
+        shadow_dy: 10.0
+        shadow_alpha: pal.shadow_alpha + 0.04
+    })
+    v.row("pass", ui.Box { style: pass_st, h: .Hug, w: .Fill, gap: 14.0, align: .Center }, |mut v| {
+        if creating {
+            let tile_st = v.style(ui.Style {
+                gradient: .Some(ui.Gradient { from: pal.accent_strong, to: pal.accent_hover, vertical: true, rim_alpha: 0.0 })
+                radius: 16.0
+                clip_children: true
+            })
+            v.row("pass_avatar", ui.Box { style: tile_st, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 64.0 }, align: .Center }, |mut v| {
+                v.decorative()
+                let ts = v.style(ui.Style { font: ui.Font.aligned(26.0, ui.FACE_MEDIUM, .Center), color: .Some(pal.on_color) })
+                v.text_box("glyph", "＋", .Fill, .Hug, ts)
+            })
+        } else {
+            match sel {
+                .Some(p) => draw_avatar(mut v, "pass_avatar", p.name, initials(p.name), 64.0, 16.0, 20.0, pal),
+                .None => {
+                    let tile_st = v.style(ui.Style { bg: .Some(pal.surface2), radius: 16.0 })
+                    v.row("pass_avatar", ui.Box { style: tile_st, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 64.0 }, align: .Center }, |mut v| {
+                        v.decorative()
+                        let ts = v.style(ui.Style { font: ui.Font.aligned(20.0, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.ink3) })
+                        v.text_box("glyph", "GP", .Fill, .Hug, ts)
+                    })
+                }
+            }
+        }
+        v.col("pass_info", ui.Box { h: .Hug, w: .Fill, gap: 5.0 }, |mut v| {
+            if creating {
+                let t1 = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+                v.text_box("pass_name", "Nuevo perfil", .Fill, .Hug, t1)
+                let t2 = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                v.text_box("pass_sub", "Completa los datos y guarda", .Fill, .Hug, t2)
+                v.row("pass_chips", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                    draw_chip(mut v, "draft_chip", "BORRADOR", pal.accent, pal.accent, pal, true)
+                })
+            } else {
+                match sel {
+                    .Some(p) => {
+                        let t1 = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+                        v.text_box("pass_name", elide(p.name, 34), .Fill, .Hug, t1)
+                        let t2 = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                        v.text_box("pass_sub", elide(p.user_email, 44), .Fill, .Hug, t2)
+                        let is_active = match s.active_id {
+                            .Some(id) => id == p.id,
+                            .None => false,
+                        }
+                        // Drift is a property of the active profile, never of another selected one.
+                        let drift_for_pass = pass_drift(s.selected_id, s.active_id, s.drift_actual)
+                        if is_active || drift_for_pass.is_some() {
+                            v.row("status_chips", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }, |mut v| {
+                                if is_active {
+                                    draw_active_pill(mut v, pal, "Activo")
+                                }
+                                if drift_for_pass is .Some(cur) {
+                                    let did = v.scope_id().child("pass_drift")
+                                    let dst = v.style(ui.Style {
+                                        bg: .Some(pal.warn_bg)
+                                        hover_bg: .Some(over(pal.warn_bg, pal.warn, 0.10))
+                                        pressed_bg: .Some(over(pal.warn_bg, pal.warn, 0.18))
+                                        corners: .Capsule
+                                        pad: ui.Insets.xy(8.0, 3.0)
+                                        focus_for: did
+                                        animate: anim
+                                    })
+                                    v.row("pass_drift", ui.Box { h: .Hug, w: .Hug, gap: 5.0, align: .Center, style: dst }, |mut v| {
+                                        v.on_click(.RefreshDrift)
+                                        v.describe(ui.SELECTABLE, "")
+                                        v.describe_click_label("Desincronizado. Actualizar estado")
+                                        let d = v.style(ui.Style { bg: .Some(pal.warn), corners: .Circle })
+                                        v.row("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: d }, |mut v| {
+                                            v.decorative()
+                                        })
+                                        let wt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(pal.warn) })
+                                        v.text("txt", "Desincronizado", wt)
+                                    })
+                                    let cst = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                                    v.text_box("drift_detail", "git global: ${elide(cur, 24)}", .Hug, .Hug, cst)
+                                }
+                            })
+                        }
+                        let has_gh = opt_has(p.gh_account)
+                        let has_ssh = opt_has(p.ssh_key_path)
+                        let has_signing = opt_has(p.signing_key)
+                        let has_branch = opt_has(p.default_branch)
+                        let extras = p.extra_config.len()
+                        if has_gh || has_ssh || has_signing || has_branch || extras > 0 {
+                            v.row("caps", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                                if has_gh {
+                                    draw_chip(mut v, "cap_gh", "gh @${elide(opt_text(p.gh_account).trim(), 16)}", pc, pc, pal, true)
+                                }
+                                if has_ssh {
+                                    draw_chip(mut v, "cap_ssh", "ssh ${elide(file_name(opt_text(p.ssh_key_path).trim()), 16)}", pc, pc, pal, true)
+                                }
+                                if has_signing {
+                                    draw_chip(mut v, "cap_gpg", "firma ${elide(file_name(opt_text(p.signing_key).trim()), 14)}", pc, pc, pal, true)
+                                }
+                                if has_branch {
+                                    draw_chip(mut v, "cap_branch", "rama ${elide(opt_text(p.default_branch).trim(), 10)}", pc, pc, pal, true)
+                                }
+                                if extras > 0 {
+                                    draw_chip(mut v, "cap_extra", extra_config_chip(extras), pc, pc, pal, true)
+                                }
+                            })
+                        }
+                    }
+                    .None => {
+                        let t1 = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+                        v.text_box("pass_name", "Perfiles", .Fill, .Hug, t1)
+                        let t2 = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                        v.text_box("pass_sub", "Selecciona o crea un perfil", .Fill, .Hug, t2)
+                    }
+                }
+            }
+        })
+        if sel is .Some(_) {
+            v.col("pass_actions", ui.Box { h: .Hug, w: .Hug, gap: 6.0, align: .End }, |mut v| {
+                draw_button(mut v, pal, "dup_btn", "Duplicar", .Secondary, s.busy, .Hug, 30.0, 12.5, 12.0, anim, .Duplicate)
+                draw_button(mut v, pal, "del_btn", "Eliminar", .GhostDanger, s.busy, .Hug, 30.0, 12.5, 12.0, anim, .RequestDelete)
+            })
+        }
+    })
+}
+
+priv fn stacked_field(mut v: ui.View<Msg>, pal: Palette, anim: bool, col_key: str, field_key: str, label: str, f: ui.TextField, error: Option<str>, edit_field: EditField, caption: str) {
+    v.col(col_key, ui.Box { h: .Hug, w: .Fill, gap: 5.0 }, |mut v| {
+        let ls = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(pal.ink2) })
+        v.text("label", label, ls)
+        draw_input(mut v, pal, anim, field_key, label, f, error, |move c| Msg.Edit { field: edit_field, change: move c })
+        if !caption.is_empty() {
+            let cs = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+            v.text_box("hint", caption, .Fill, .Hug, cs)
+        }
+        if error is .Some(e) {
+            draw_field_error(mut v, pal, e.clone())
+        }
+    })
+}
+
+priv fn draw_editor(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let pc = profile_color(s.f_name.value)
+    if s.errors.general is .Some(e) {
+        let gst = v.style(ui.Style {
+            bg: .Some(pal.danger_bg)
+            border_w: 1.0
+            border: .Some(pal.danger.with_alpha(0.35))
+            radius: 12.0
+            pad: ui.Insets.xy(12.0, 10.0)
+        })
+        v.row("general_banner", ui.Box { h: .Hug, w: .Fill, style: gst }, |mut v| {
+            let ts = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(pal.danger) })
+            v.text_box("general_txt", e.clone(), .Fill, .Hug, ts)
+        })
+    }
+    // CUENTA
+    let c1 = v.style(ui.Style { pad: ui.Insets.all(18.0), ..card_style(pal) })
+    v.col("card_account", ui.Box { h: .Hug, w: .Fill, gap: 12.0, style: c1 }, |mut v| {
+        card_title(mut v, pal, pc, "CUENTA")
+        let gh_caption: str = if s.gh_accounts.len() > 0 {
+            "Detectadas: ${std.text.join(s.gh_accounts, ", ")}"
+        } else {
+            "Opcional · cuenta de GitHub CLI"
+        }
+        v.row("row_account", ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Start }, |mut v| {
+            stacked_field(mut v, pal, anim, "col_name", "name", "Nombre", s.f_name, s.errors.name, .Name, "")
+            stacked_field(mut v, pal, anim, "col_gh", "gh", "Cuenta gh", s.f_gh, .None, .Gh, gh_caption)
+        })
+    })
+    // GIT
+    let c2 = v.style(ui.Style { pad: ui.Insets.all(18.0), ..card_style(pal) })
+    v.col("card_git", ui.Box { h: .Hug, w: .Fill, gap: 12.0, style: c2 }, |mut v| {
+        card_title(mut v, pal, pc, "GIT")
+        v.row("row_git", ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Start }, |mut v| {
+            stacked_field(mut v, pal, anim, "col_git_name", "git_name", "user.name", s.f_git_name, s.errors.git_name, .GitName, "")
+            stacked_field(mut v, pal, anim, "col_email", "email", "user.email", s.f_email, s.errors.email, .Email, "")
+        })
+    })
+    // SSH
+    let c3 = v.style(ui.Style { pad: ui.Insets.all(18.0), ..card_style(pal) })
+    v.col("card_ssh", ui.Box { h: .Hug, w: .Fill, gap: 12.0, style: c3 }, |mut v| {
+        card_title(mut v, pal, pc, "SSH")
+        stacked_field(mut v, pal, anim, "col_ssh", "ssh", "Ruta de llave", s.f_ssh, s.errors.ssh, .Ssh, "ej. C:\\Users\\tu\\.ssh\\id_ed25519")
+    })
+    // Advanced toggle
+    let aid = v.scope_id().child("adv_toggle")
+    let ast = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        hover_bg: .Some(over(pal.surface, pal.ink, 0.04))
+        pressed_bg: .Some(over(pal.surface, pal.ink, 0.08))
+        border_w: 1.0
+        border: .Some(pal.hairline)
+        radius: 14.0
+        pad: ui.Insets.xy(14.0, 12.0)
+        focus_for: aid
+        animate: anim
+        shadow_blur: 10.0
+        shadow_dy: 3.0
+        shadow_alpha: pal.shadow_alpha * 0.5
+    })
+    v.row("adv_toggle", ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Center, style: ast }, |mut v| {
+        v.on_click(.ToggleAdvanced)
+        v.describe(if s.show_advanced { ui.EXPANDED } else { 0u8 }, "")
+        v.describe_click_label(if s.show_advanced { "Ocultar ajustes avanzados" } else { "Mostrar ajustes avanzados" })
+        let circ = v.style(ui.Style { bg: .Some(pal.accent_soft), corners: .Circle })
+        v.row("ind", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, style: circ }, |mut v| {
+            v.decorative()
+            let glyph = if s.show_advanced { "－" } else { "＋" }
+            let gs = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.accent_ink) })
+            v.text_box("g", glyph, .Fill, .Hug, gs)
+        })
+        v.col("adv_text", ui.Box { h: .Hug, w: .Fill, gap: 1.0 }, |mut v| {
+            let ts = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+            v.text_box("label", "Ajustes avanzados", .Fill, .Hug, ts)
+            let hs = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+            v.text_box("hint", "Firma, rama inicial y config extra", .Fill, .Hug, hs)
+        })
+        let chev = if s.show_advanced { "⌃" } else { "⌄" }
+        let cs = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.ink3) })
+        v.text("chev", chev, cs)
+    })
+    if s.show_advanced {
+        let c4 = v.style(ui.Style { pad: ui.Insets.all(18.0), ..card_style(pal) })
+        v.col("card_advanced", ui.Box { h: .Hug, w: .Fill, gap: 12.0, style: c4 }, |mut v| {
+            card_title(mut v, pal, pc, "AVANZADO")
+            v.row("row_adv", ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Start }, |mut v| {
+                stacked_field(mut v, pal, anim, "col_signing", "signing", "Llave de firma", s.f_signing, s.errors.signing, .Signing, "user.signingkey + commit.gpgsign")
+                stacked_field(mut v, pal, anim, "col_branch", "branch", "Rama inicial", s.f_branch, s.errors.branch, .Branch, "ej. main")
+            })
+            stacked_field(mut v, pal, anim, "col_extra", "extra", "Config extra", s.f_extra, s.errors.extra, .Extra, "Pares separados por ';': core.autocrlf = input; pull.rebase = true")
+        })
+    }
+}
+
+priv fn diff_line(mut v: ui.View<Msg>, pal: Palette, key: str, sign: str, body: str, col: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(col) })
+    v.text_box(key, "${sign} ${body}", .Fill, .Hug, st)
+}
+
+priv fn draw_live_preview(s: AppState, mut v: ui.View<Msg>, pal: Palette) {
+    let cs = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.hairline)
+        radius: 16.0
+        pad: ui.Insets.all(16.0)
+        shadow_blur: 16.0
+        shadow_dy: 5.0
+        shadow_alpha: pal.shadow_alpha * 0.8
+    })
+    v.col("preview_card", ui.Box { h: .Hug, w: .Fill, gap: 12.0, style: cs }, |mut v| {
+        v.row("pv_head", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center }, |mut v| {
+            let dot = v.style(ui.Style { bg: .Some(pal.accent), corners: .Circle })
+            v.row("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot }, |mut v| {
+                v.decorative()
+            })
+            let ts = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink3) })
+            v.text("pv_title", "VISTA PREVIA EN VIVO", ts)
+            v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+            let live = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(pal.accent_ink) })
+            v.text("live", "EN VIVO", live)
+        })
+        let draft = draft_profile(s)
+        let fe = form_errors(draft)
+        if has_form_errors(fe) {
+            let es = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(pal.danger) })
+            v.text_box("pv_invalid", "Completa los campos obligatorios para ver la vista previa.", .Fill, .Hug, es)
+            let hint = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+            v.text_box("pv_hint", "Los cambios se muestran como un diff de git: - lo actual, + lo nuevo.", .Fill, .Hug, hint)
+        } else {
+            let diffs = identity_diff(s.global_name, s.global_email, draft)
+            let extras = extra_preview_items(draft, s.ssh_path, s.gh_found)
+            if diffs.len() == 0 && extras.len() == 0 {
+                draw_caption(mut v, pal, "pv_none", "Sin cambios pendientes.")
+            }
+            if diffs.len() > 0 {
+                v.col("pv_diff", ui.Box { h: .Hug, w: .Fill, gap: 6.0 }, |mut v| {
+                    for i in 0..diffs.len() {
+                        let d = diffs[i]
+                        let col = if d.sign == "+" {
+                            pal.good
+                        } else if d.sign == "=" {
+                            pal.ink2
+                        } else {
+                            pal.ink3
+                        }
+                        diff_line(mut v, pal, "d-${i}", d.sign, d.text, col)
+                    }
+                })
+            }
+            if extras.len() > 0 {
+                hairline_bar(mut v, pal, "pv_sep")
+                v.col("pv_extras", ui.Box { h: .Hug, w: .Fill, gap: 6.0 }, |mut v| {
+                    for i in 0..extras.len() {
+                        diff_line(mut v, pal, "x-${i}", "+", compact_preview_line(extras[i]), pal.good)
+                    }
+                })
+            }
+            let hint = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+            v.text_box("pv_hint", "Vista previa de solo lectura. Nada se aplica hasta que confirmes.", .Fill, .Hug, hint)
+        }
+    })
+}
+
+priv fn draw_profile_tab(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    if s.profiles.len() == 0 && !s.creating {
+        draw_empty_state(s, mut v, pal, anim)
+        return
+    }
+    v.col("tab_profile", ui.Box { h: .Fill, w: .Fill, gap: 0.0 }, |mut v| {
+        let pp = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 8.0, right: 24.0, bottom: 12.0 } })
+        v.col("pass_row", ui.Box { h: .Hug, w: .Fill, style: pp }, |mut v| {
+            draw_identity_pass(s, mut v, pal, anim)
+        })
+        let ws = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 0.0 } })
+        v.row("workspace", ui.Box { h: .Fill, w: .Fill, gap: 16.0, style: ws }, |mut v| {
+            let ed_st = v.style(ui.Style { pad: ui.Insets { right: 2.0, bottom: 16.0 } })
+            v.scroll("editor", ui.Box { h: .Fill, w: .Fill, gap: 14.0, style: ed_st }, |mut v| {
+                draw_editor(s, mut v, pal, anim)
+            })
+            v.col("preview_col", ui.Box { w: .Fixed { pt: 292.0 }, h: .Fill, gap: 0.0 }, |mut v| {
+                let pv_st = v.style(ui.Style { pad: ui.Insets { bottom: 16.0 } })
+                v.scroll("preview_scroll", ui.Box { h: .Fill, w: .Fill, style: pv_st }, |mut v| {
+                    draw_live_preview(s, mut v, pal)
+                })
+            })
+        })
+        hairline_bar(mut v, pal, "footer_line")
+        draw_footer(s, mut v, pal, anim)
+    })
+}
+
+priv fn draw_footer(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        pad: ui.Insets { left: 24.0, top: 10.0, right: 24.0, bottom: 14.0 }
+    })
+    v.row("footer", ui.Box { h: .Hug, w: .Fill, gap: 10.0, align: .Center, style: st }, |mut v| {
+        let has_editor = s.creating || s.selected_id.is_some()
+        let sum: str = if s.summary.is_empty() { "Sin cambios todavía" } else { s.summary.clone() }
+        let tone = if s.summary_tone is .Neutral { pal.ink2 } else { tone_color(pal, s.summary_tone) }
+        if s.report.has_report {
+            let sid = v.scope_id().child("summary_btn")
+            let sst = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(over(pal.bg, pal.ink, 0.05))
+                pressed_bg: .Some(over(pal.bg, pal.ink, 0.09))
+                radius: 10.0
+                pad: ui.Insets.xy(8.0, 6.0)
+                focus_for: sid
+                animate: anim
+            })
+            v.row("summary_btn", ui.Box { h: .Hug, w: .Hug, gap: 8.0, align: .Center, style: sst }, |mut v| {
+                v.on_click(.OpenReport)
+                v.describe(ui.SELECTABLE, "")
+                v.describe_click_label("Ver último resultado")
+                let tst = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(tone) })
+                v.text("summary", sum, tst)
+                let det = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                v.text("detail_link", "Ver detalle", det)
+            })
+        } else {
+            let tst = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(tone) })
+            v.text_box("summary_plain", sum, .Hug, .Hug, tst)
+        }
+        v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+        draw_button(mut v, pal, "save_btn", "Guardar", .Secondary, s.busy || !has_editor, .Hug, 36.0, 13.0, 14.0, anim, .Save)
+        draw_button(mut v, pal, "apply_btn", "Previsualizar y aplicar", .Primary, s.busy || !has_editor, .Hug, 36.0, 13.0, 16.0, anim, .RequestApply)
+    })
+}
+
+priv fn draw_empty_state(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let _ = s
+    let _ = anim
+    v.col("empty", ui.Box { h: .Fill, w: .Fill, gap: 14.0, align: .Center, justify: .Center, pad: ui.Insets { bottom: 28.0 } }, |mut v| {
+        let tile = v.style(ui.Style {
+            gradient: .Some(ui.Gradient { from: pal.accent_strong, to: pal.accent_hover, vertical: true, rim_alpha: 0.0 })
+            radius: 18.0
+            clip_children: true
+        })
+        v.row("empty_tile", ui.Box { style: tile, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 64.0 }, align: .Center }, |mut v| {
+            v.decorative()
+            let ts = v.style(ui.Style { font: ui.Font.aligned(22.0, ui.FACE_BOLD, .Center), color: .Some(pal.on_color) })
+            v.text_box("gp", "GP", .Fill, .Hug, ts)
+        })
+        let t1 = v.style(ui.Style { font: ui.Font.aligned(26.0, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.ink) })
+        v.text_box("empty_title", "Tu identidad de Git, en un solo lugar", .Fill, .Hug, t1)
+        let t2 = v.style(ui.Style { font: ui.Font.aligned(13.5, ui.FACE_REGULAR, .Center), color: .Some(pal.ink2) })
+        v.text_box("empty_desc", "Crea perfiles, previsualiza cada cambio y aplica tu identidad con un clic.", .Fill, .Hug, t2)
+        v.row("steps", ui.Box { h: .Hug, w: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            v.decorative()
+            let steps: Vec<str> = ["Crea tu perfil", "Previsualiza los cambios", "Aplica y listo"]
+            for i in 0..steps.len() {
+                let cst = v.style(ui.Style {
+                    bg: .Some(pal.surface)
+                    border_w: 1.0
+                    border: .Some(pal.hairline)
+                    radius: 12.0
+                    pad: ui.Insets.xy(14.0, 10.0)
+                    shadow_blur: 10.0
+                    shadow_dy: 3.0
+                    shadow_alpha: pal.shadow_alpha * 0.6
+                })
+                v.row("step-${i}", ui.Box { h: .Hug, w: .Hug, gap: 8.0, align: .Center, style: cst }, |mut v| {
+                    let circ = v.style(ui.Style { bg: .Some(pal.accent_soft), corners: .Circle })
+                    v.row("num", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, style: circ }, |mut v| {
+                        v.decorative()
+                        let ns = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.accent_ink) })
+                        v.text_box("n", "${i + 1}", .Fill, .Hug, ns)
+                    })
+                    let ts = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+                    v.text("lbl", steps[i], ts)
+                })
+            }
+        })
+        v.spacer("gap", .Fixed { pt: 0.0 }, .Fixed { pt: 4.0 })
+        v.row("empty_actions", ui.Box { h: .Hug, w: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            v.decorative()
+            draw_button(mut v, pal, "empty_new", "Crear perfil", .Primary, false, .Hug, 38.0, 13.5, 18.0, anim, .New)
+            draw_button(mut v, pal, "empty_import", "Importar del sistema", .Secondary, false, .Hug, 38.0, 13.5, 16.0, anim, .ImportSystem)
+        })
+    })
+}
+
+// ---------------------------------------------------------------- settings tab
+
+priv fn toggle_switch(mut v: ui.View<Msg>, pal: Palette, anim: bool, checked: bool, label: str, move msg: Msg) {
+    let id = v.scope_id().child("switch")
+    let trace = if checked { pal.accent } else { pal.surface3 }
+    let bord = if checked { pal.accent } else { pal.hairline_strong }
+    let st = v.style(ui.Style {
+        bg: .Some(trace)
+        border_w: 1.0
+        border: .Some(bord)
+        corners: .Capsule
+        pad: ui.Insets.all(3.0)
+        focus_for: id
+        animate: anim
+    })
+    v.row("switch", ui.Box { w: .Fixed { pt: 42.0 }, h: .Fixed { pt: 24.0 }, align: .Center, style: st }, |mut v| {
+        v.on_click(move msg)
+        v.describe_switch(checked)
+        v.describe_click_label(label)
+        let thumb = v.style(ui.Style {
+            bg: .Some(pal.knob)
+            corners: .Circle
+            shadow_blur: 4.0
+            shadow_dy: 1.0
+            shadow_alpha: 0.22
+        })
+        if checked {
+            v.spacer("a", .Fill, .Fixed { pt: 0.0 })
+            v.row("thumb", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: thumb }, |mut v| {
+                v.decorative()
+            })
+        } else {
+            v.row("thumb", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style: thumb }, |mut v| {
+                v.decorative()
+            })
+            v.spacer("b", .Fill, .Fixed { pt: 0.0 })
+        }
+    })
+}
+
+priv fn toggle_row(mut v: ui.View<Msg>, pal: Palette, anim: bool, key: str, label: str, hint: str, checked: bool, move msg: Msg) {
+    v.row(key, ui.Box { h: .Hug, w: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(8.0, 11.0) }, |mut v| {
+        v.col("txt", ui.Box { h: .Hug, w: .Fill, gap: 2.0 }, |mut v| {
+            let ls = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+            v.text_box("label", label, .Fill, .Hug, ls)
+            let hs = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+            v.text_box("hint", hint, .Fill, .Hug, hs)
+        })
+        toggle_switch(mut v, pal, anim, checked, label, move msg)
+    })
+}
+
+priv fn info_row(mut v: ui.View<Msg>, pal: Palette, key: str, label: str, value: str) {
+    v.row(key, ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0, 11.0) }, |mut v| {
+        v.col("txt", ui.Box { h: .Hug, w: .Fill, gap: 2.0 }, |mut v| {
+            let ls = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+            v.text_box("label", label, .Fill, .Hug, ls)
+            let vs = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(pal.ink2) })
+            v.text_box("value", elide(value, 68), .Fill, .Hug, vs)
+        })
+    })
+}
+
+priv fn nav_row(mut v: ui.View<Msg>, pal: Palette, anim: bool, key: str, label: str, hint: str, danger: bool, move msg: Msg) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(over(pal.surface, pal.ink, 0.045))
+        pressed_bg: .Some(over(pal.surface, pal.ink, 0.09))
+        radius: 10.0
+        pad: ui.Insets.xy(8.0, 11.0)
+        focus_for: id
+        animate: anim
+    })
+    let label_col = if danger { pal.danger } else { pal.accent_ink }
+    v.row(key, ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Center, style: st }, |mut v| {
+        v.on_click(move msg)
+        v.describe(ui.SELECTABLE, "")
+        v.describe_click_label(label)
+        v.col("txt", ui.Box { h: .Hug, w: .Fill, gap: 2.0 }, |mut v| {
+            let ls = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(label_col) })
+            v.text_box("label", label, .Fill, .Hug, ls)
+            let hs = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+            v.text_box("hint", hint, .Fill, .Hug, hs)
+        })
+        let arrow = if danger { "›" } else { "›" }
+        let as = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_MEDIUM), color: .Some(label_col) })
+        v.text("arrow", arrow, as)
+    })
+}
+
+priv fn theme_seg_button(mut v: ui.View<Msg>, pal: Palette, anim: bool, key: str, label: str, selected: bool, theme_id: str) {
+    let id = v.scope_id().child(key)
+    let font = ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+    let st = if selected {
+        ui.Style {
+            bg: .Some(pal.surface)
+            color: .Some(pal.ink)
+            radius: 8.0
+            pad: ui.Insets.xy(14.0, 5.0)
+            font: font
+            focus_for: id
+            animate: anim
+            border_w: 1.0
+            border: .Some(pal.hairline)
+            shadow_blur: 4.0
+            shadow_dy: 1.0
+            shadow_alpha: 0.10
+        }
+    } else {
+        ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(over(pal.surface3, pal.ink, 0.06))
+            pressed_bg: .Some(over(pal.surface3, pal.ink, 0.11))
+            color: .Some(pal.ink2)
+            radius: 8.0
+            pad: ui.Insets.xy(14.0, 5.0)
+            font: font
+            focus_for: id
+            animate: anim
+        }
+    }
+    v.button_box(key, label, .Hug, .Fixed { pt: 28.0 }, v.style(st), .SetTheme { theme: theme_id.clone() })
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+priv fn draw_settings_tab(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let st = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 6.0, right: 24.0, bottom: 24.0 } })
+    v.scroll("settings_scroll", ui.Box { h: .Fill, w: .Fill, style: st }, |mut v| {
+        v.col("settings_center", ui.Box { h: .Hug, w: .Fill, align: .Center }, |mut v| {
+            v.col("settings_inner", ui.Box { h: .Hug, w: .Fill, max_w: 720.0, gap: 18.0 }, |mut v| {
+                // APARIENCIA
+                v.col("grp_appearance", ui.Box { h: .Hug, w: .Fill, gap: 8.0 }, |mut v| {
+                    section_label(mut v, pal, "cap_appearance", "APARIENCIA")
+                    let cs = v.style(flat_card_style(pal))
+                    v.col("card_appearance", ui.Box { h: .Hug, w: .Fill, gap: 0.0, style: cs }, |mut v| {
+                        v.row("row_theme", ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0, 11.0) }, |mut v| {
+                            v.col("txt", ui.Box { h: .Hug, w: .Fill, gap: 2.0 }, |mut v| {
+                                let ls = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+                                v.text_box("label", "Tema", .Fill, .Hug, ls)
+                                let hs = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                                v.text_box("hint", "Cream es el tema claro; Tinta el oscuro", .Fill, .Hug, hs)
+                            })
+                            let seg = v.style(ui.Style { bg: .Some(pal.surface3), radius: 10.0, pad: ui.Insets.xy(3.0, 3.0) })
+                            v.row("theme_seg", ui.Box { h: .Hug, w: .Hug, gap: 2.0, style: seg }, |mut v| {
+                                v.decorative()
+                                theme_seg_button(mut v, pal, anim, "seg_cream", "Cream", !pal.dark, "cream")
+                                theme_seg_button(mut v, pal, anim, "seg_tinta", "Tinta", pal.dark, "tinta")
+                            })
+                        })
+                        hairline_bar(mut v, pal, "sep_theme")
+                        toggle_row(mut v, pal, anim, "row_reduce", "Reducir movimiento", "Desactiva animaciones y transiciones", s.settings.reduce_motion, .ToggleReduceMotion)
+                    })
+                })
+                // COMPORTAMIENTO
+                v.col("grp_behavior", ui.Box { h: .Hug, w: .Fill, gap: 8.0 }, |mut v| {
+                    section_label(mut v, pal, "cap_behavior", "COMPORTAMIENTO")
+                    let cs = v.style(flat_card_style(pal))
+                    v.col("card_behavior", ui.Box { h: .Hug, w: .Fill, gap: 0.0, style: cs }, |mut v| {
+                        toggle_row(mut v, pal, anim, "row_confirm", "Confirmar antes de aplicar", "Muestra el resumen de cambios antes de aplicar", s.settings.confirm_before_apply, .ToggleConfirmApply)
+                        hairline_bar(mut v, pal, "sep_confirm")
+                        toggle_row(mut v, pal, anim, "row_autoimport", "Importar perfiles automáticamente", "Al iniciar sin perfiles, detecta los del sistema", s.settings.auto_import, .ToggleAutoImport)
+                        hairline_bar(mut v, pal, "sep_autoimport")
+                        toggle_row(mut v, pal, anim, "row_advanced", "Abrir ajustes avanzados", "Muestra firma, rama y config extra al editar", s.settings.advanced_open, .ToggleAdvancedOpen)
+                    })
+                })
+                // DATOS
+                v.col("grp_data", ui.Box { h: .Hug, w: .Fill, gap: 8.0 }, |mut v| {
+                    section_label(mut v, pal, "cap_data", "DATOS")
+                    let cs = v.style(flat_card_style(pal))
+                    v.col("card_data", ui.Box { h: .Hug, w: .Fill, gap: 0.0, style: cs }, |mut v| {
+                        info_row(mut v, pal, "row_cfg", "Carpeta de configuración", s.config_path)
+                        hairline_bar(mut v, pal, "sep_cfg")
+                        info_row(mut v, pal, "row_ssh", "Archivo de configuración SSH", s.ssh_path)
+                        hairline_bar(mut v, pal, "sep_ssh")
+                        info_row(mut v, pal, "row_gh", "hosts.yml de GitHub CLI", s.gh_hosts_path_value)
+                        hairline_bar(mut v, pal, "sep_gh")
+                        nav_row(mut v, pal, anim, "row_open_cfg", "Abrir carpeta de configuración", "Se abre en el Explorador de Windows", false, .OpenFolder { path: s.config_path.clone() })
+                        hairline_bar(mut v, pal, "sep_open")
+                        nav_row(mut v, pal, anim, "row_export", "Exportar respaldo", "Guarda todos tus perfiles en profiles.backup.json", false, .ExportBackup)
+                        hairline_bar(mut v, pal, "sep_export")
+                        nav_row(mut v, pal, anim, "row_import_bk", "Importar respaldo", "Agrega los perfiles de profiles.backup.json", false, .ImportBackup)
+                        hairline_bar(mut v, pal, "sep_import")
+                        nav_row(mut v, pal, anim, "row_reset", "Restaurar valores por defecto", "Restablece solo estos ajustes; tus perfiles no se tocan", true, .RequestResetSettings)
+                    })
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------- about tab
+
+priv fn link_row(mut v: ui.View<Msg>, pal: Palette, anim: bool, key: str, label: str, url: str) {
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(over(pal.surface, pal.ink, 0.045))
+        pressed_bg: .Some(over(pal.surface, pal.ink, 0.09))
+        radius: 10.0
+        pad: ui.Insets.xy(8.0, 11.0)
+        focus_for: id
+        animate: anim
+    })
+    v.row(key, ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Center, style: st }, |mut v| {
+        v.on_click(.OpenUrl { url: url.clone() })
+        v.describe(ui.SELECTABLE, "")
+        v.describe_click_label("Abrir ${label}")
+        v.col("txt", ui.Box { h: .Hug, w: .Fill, gap: 2.0 }, |mut v| {
+            let ls = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.accent_ink) })
+            v.text_box("label", label, .Fill, .Hug, ls)
+            let hs = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(pal.ink2) })
+            v.text_box("hint", url.replace("https://", "").replace("http://", ""), .Fill, .Hug, hs)
+        })
+        let as = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.accent_ink) })
+        v.text("arrow", "↗", as)
+    })
+}
+
+priv fn step_row(mut v: ui.View<Msg>, pal: Palette, key: str, n: u64, text: str) {
+    v.row(key, ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Start, pad: ui.Insets.xy(8.0, 11.0) }, |mut v| {
+        let circ = v.style(ui.Style { bg: .Some(pal.accent_soft), corners: .Circle })
+        v.row("num", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, style: circ }, |mut v| {
+            v.decorative()
+            let ns = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.accent_ink) })
+            v.text_box("n", "${n}", .Fill, .Hug, ns)
+        })
+        let ts = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(pal.ink) })
+        v.text_box("txt", text, .Fill, .Hug, ts)
+    })
+}
+
+priv fn kbd_chip(mut v: ui.View<Msg>, pal: Palette, key: str, text: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.surface2)
+        border_w: 1.0
+        border: .Some(pal.hairline_strong)
+        radius: 6.0
+        pad: ui.Insets.xy(7.0, 3.0)
+    })
+    v.row(key, ui.Box { h: .Hug, w: .Hug, style: st }, |mut v| {
+        v.decorative()
+        let ts = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(pal.ink2) })
+        v.text("k", text, ts)
+    })
+}
+
+priv fn shortcut_row(mut v: ui.View<Msg>, pal: Palette, key: str, label: str, keys: str) {
+    v.row(key, ui.Box { h: .Hug, w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(8.0, 10.0) }, |mut v| {
+        let ls = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+        v.text_box("label", label, .Fill, .Hug, ls)
+        kbd_chip(mut v, pal, "kbd", keys)
+    })
+}
+
+priv fn draw_about_tab(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let _ = s
+    let st = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 24.0 } })
+    v.scroll("about_scroll", ui.Box { h: .Fill, w: .Fill, style: st }, |mut v| {
+        v.col("about_center", ui.Box { h: .Hug, w: .Fill, align: .Center }, |mut v| {
+            v.col("about_inner", ui.Box { h: .Hug, w: .Fill, max_w: 620.0, gap: 18.0 }, |mut v| {
+                // hero
+                v.col("about_hero", ui.Box { h: .Hug, w: .Fill, gap: 6.0, align: .Center, pad: ui.Insets { top: 14.0, bottom: 2.0 } }, |mut v| {
+                    let tile = v.style(ui.Style {
+                        gradient: .Some(ui.Gradient { from: pal.accent_strong, to: pal.accent_hover, vertical: true, rim_alpha: 0.0 })
+                        radius: 18.0
+                        clip_children: true
+                        shadow_blur: 18.0
+                        shadow_dy: 6.0
+                        shadow_alpha: pal.shadow_alpha + 0.04
+                    })
+                    v.row("about_tile", ui.Box { style: tile, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 64.0 }, align: .Center }, |mut v| {
+                        v.decorative()
+                        let ts = v.style(ui.Style { font: ui.Font.aligned(22.0, ui.FACE_BOLD, .Center), color: .Some(pal.on_color) })
+                        v.text_box("gp", "GP", .Fill, .Hug, ts)
+                    })
+                    let ns = v.style(ui.Style { font: ui.Font.aligned(24.0, ui.FACE_SEMIBOLD, .Center), color: .Some(pal.ink) })
+                    v.text_box("about_name", "Git Profile Switcher", .Fill, .Hug, ns)
+                    let vs = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(pal.ink3) })
+                    v.text_box("about_version", "Versión 2.0.0", .Fill, .Hug, vs)
+                    v.row("author_row", ui.Box { h: .Hug, w: .Hug, gap: 2.0, align: .Center }, |mut v| {
+                        let as1 = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                        v.text("by", "Creado por", as1)
+                        let aid = v.scope_id().child("author_link")
+                        let ast = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear())
+                            hover_bg: .Some(over(pal.bg, pal.ink, 0.06))
+                            pressed_bg: .Some(over(pal.bg, pal.ink, 0.10))
+                            radius: 6.0
+                            pad: ui.Insets.xy(5.0, 2.0)
+                            focus_for: aid
+                            animate: anim
+                        })
+                        v.row("author_link", ui.Box { h: .Hug, w: .Hug, style: ast }, |mut v| {
+                            v.on_click(.OpenUrl { url: "https://github.com/Canopus44" })
+                            v.describe(ui.SELECTABLE, "")
+                            v.describe_click_label("Abrir GitHub de Canopus44")
+                            let al = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(pal.accent_ink) })
+                            v.text("link", "Canopus44", al)
+                        })
+                    })
+                    let ds = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(pal.ink2) })
+                    v.text_box("about_desc", "Cambia tu identidad de Git con un clic: perfiles, SSH y GitHub CLI en un solo lugar, con vista previa en vivo y deshacer.", .Fill, .Hug, ds)
+                })
+                // NOVEDADES
+                v.col("grp_news", ui.Box { h: .Hug, w: .Fill, gap: 8.0 }, |mut v| {
+                    section_label(mut v, pal, "cap_news", "NOVEDADES")
+                    let cs = v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0), ..card_style(pal) })
+                    v.col("card_news", ui.Box { h: .Hug, w: .Fill, gap: 8.0, style: cs }, |mut v| {
+                        let news: Vec<str> = [
+                            "Reescrito en Blood",
+                            "Identidad Cream / Tinta",
+                            "Vista previa en vivo tipo git diff",
+                            "Deshacer último cambio",
+                        ]
+                        for i in 0..news.len() {
+                            v.row("news-${i}", ui.Box { h: .Hug, w: .Fill, gap: 8.0, align: .Center }, |mut v| {
+                                let dot = v.style(ui.Style { bg: .Some(pal.accent), corners: .Circle })
+                                v.row("dot", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: dot }, |mut v| {
+                                    v.decorative()
+                                })
+                                let ts = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+                                v.text("txt", news[i], ts)
+                            })
+                        }
+                    })
+                })
+                // CÓMO FUNCIONA
+                v.col("grp_how", ui.Box { h: .Hug, w: .Fill, gap: 8.0 }, |mut v| {
+                    section_label(mut v, pal, "cap_how", "CÓMO FUNCIONA")
+                    let cs = v.style(flat_card_style(pal))
+                    v.col("card_how", ui.Box { h: .Hug, w: .Fill, gap: 0.0, style: cs }, |mut v| {
+                        step_row(mut v, pal, "step_1", 1, "Elige o crea un perfil.")
+                        hairline_bar(mut v, pal, "sep_1")
+                        step_row(mut v, pal, "step_2", 2, "Revisa la vista previa con los cambios exactos.")
+                        hairline_bar(mut v, pal, "sep_2")
+                        step_row(mut v, pal, "step_3", 3, "Aplica: git global, bloque SSH y gh se actualizan con reporte paso a paso.")
+                        hairline_bar(mut v, pal, "sep_3")
+                        step_row(mut v, pal, "step_4", 4, "Si algo no te gusta, deshaz el último cambio.")
+                    })
+                })
+                // ATAJOS
+                v.col("grp_keys", ui.Box { h: .Hug, w: .Fill, gap: 8.0 }, |mut v| {
+                    section_label(mut v, pal, "cap_keys", "ATAJOS")
+                    let cs = v.style(flat_card_style(pal))
+                    v.col("card_keys", ui.Box { h: .Hug, w: .Fill, gap: 0.0, style: cs }, |mut v| {
+                        shortcut_row(mut v, pal, "sc_new", "Nuevo perfil", "Ctrl+N")
+                        hairline_bar(mut v, pal, "sep_k1")
+                        shortcut_row(mut v, pal, "sc_save", "Guardar", "Ctrl+S")
+                        hairline_bar(mut v, pal, "sep_k2")
+                        shortcut_row(mut v, pal, "sc_apply", "Previsualizar y aplicar", "Ctrl+Enter")
+                        hairline_bar(mut v, pal, "sep_k3")
+                        shortcut_row(mut v, pal, "sc_search", "Buscar", "Ctrl+F")
+                        hairline_bar(mut v, pal, "sep_k4")
+                        shortcut_row(mut v, pal, "sc_palette", "Paleta de comandos", "Ctrl+K")
+                        hairline_bar(mut v, pal, "sep_k5")
+                        shortcut_row(mut v, pal, "sc_settings", "Ajustes", "Ctrl+,")
+                        hairline_bar(mut v, pal, "sep_k6")
+                        shortcut_row(mut v, pal, "sc_close", "Cerrar modal o paleta", "Esc")
+                    })
+                })
+                // PROYECTO
+                v.col("grp_project", ui.Box { h: .Hug, w: .Fill, gap: 8.0 }, |mut v| {
+                    section_label(mut v, pal, "cap_project", "PROYECTO")
+                    let cs = v.style(flat_card_style(pal))
+                    v.col("card_project", ui.Box { h: .Hug, w: .Fill, gap: 0.0, style: cs }, |mut v| {
+                        link_row(mut v, pal, anim, "row_repo", "Repositorio", "https://github.com/Canopus44/git-profile-switcher")
+                        hairline_bar(mut v, pal, "sep_p1")
+                        link_row(mut v, pal, anim, "row_site", "Sitio web", "https://canopus44.github.io/git-profile-switcher/")
+                        hairline_bar(mut v, pal, "sep_p2")
+                        link_row(mut v, pal, anim, "row_issues", "Reportar un problema", "https://github.com/Canopus44/git-profile-switcher/issues")
+                    })
+                })
+                // footer
+                v.col("about_footer", ui.Box { h: .Hug, w: .Fill, gap: 3.0, align: .Center, pad: ui.Insets { top: 2.0 } }, |mut v| {
+                    let f1 = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Center), color: .Some(pal.ink3) })
+                    v.text_box("tech", "Hecho con Blood 0.0.26 · pkg/ui · Licencia MIT", .Fill, .Hug, f1)
+                    let f2 = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(pal.ink3) })
+                    v.text_box("license", "© 2026 Canopus44 · Licencia MIT · Hecho con Blood", .Fill, .Hug, f2)
+                    let f3 = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Center), color: .Some(pal.ink3) })
+                    v.text_box("changelog", "Consulta los cambios de la versión 2.0.0 en CHANGELOG.md.", .Fill, .Hug, f3)
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------- modal
+
+priv fn status_symbol(status: StepStatus) -> str {
+    match status {
+        .Ok => "✓"
+        .Warning => "⚠"
+        .Error => "✕"
+    }
+}
+
+priv fn status_color(pal: Palette, status: StepStatus) -> ui.Color {
+    match status {
+        .Ok => pal.good
+        .Warning => pal.warn
+        .Error => pal.danger
+    }
+}
+
+priv fn tone_color(pal: Palette, t: Tone) -> ui.Color {
+    match t {
+        .Neutral => pal.ink2
+        .Ok => pal.good
+        .Warn => pal.warn
+        .Error => pal.danger
+    }
+}
+
+priv fn modal_title(mut v: ui.View<Msg>, pal: Palette, title: str) {
+    let ts = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+    v.text("title", title, ts)
+}
+
+priv fn modal_buttons(mut v: ui.View<Msg>, pal: Palette, anim: bool, cancel_label: str, confirm_label: str, confirm_kind: BtnKind, disabled: bool, confirm_msg: Msg) {
+    v.row("modal_buttons", ui.Box { h: .Hug, w: .Fill, gap: 10.0, align: .Center, justify: .End }, |mut v| {
+        draw_button(mut v, pal, "cancel_btn", cancel_label, .Secondary, false, .Hug, 36.0, 13.0, 14.0, anim, .CloseModal)
+        draw_button(mut v, pal, "confirm_btn", confirm_label, confirm_kind, disabled, .Hug, 36.0, 13.0, 16.0, anim, confirm_msg.clone())
+    })
+}
+
+priv fn preview_marker_col(pal: Palette, kind: PreviewKind) -> ui.Color {
+    match kind {
+        .Validation => pal.danger,
+        _ => pal.accent_ink,
+    }
+}
+
+priv fn draw_confirm_apply(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    modal_title(mut v, pal, "Previsualizar cambio")
+    let desc = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+    v.text_box("hint", "Se aplicarán estos cambios sobre tu configuración global de git.", .Fill, .Hug, desc)
+    let n = s.preview_items.len()
+    let list_h = preview_list_height(s.preview_items)
+    v.scroll("preview_list", ui.Box { h: .Fixed { pt: list_h }, w: .Fill }, |mut v| {
+        for i in 0..n {
+            let item = s.preview_items[i]
+            let col = preview_marker_col(pal, item.kind)
+            v.row_ix(i, ui.Box { h: .Hug, w: .Fill, gap: 10.0, align: .Start, pad: ui.Insets { bottom: 12.0 } }, |mut v| {
+                let ms = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(col) })
+                v.text_box("marker", "›", .Fixed { pt: 16.0 }, .Hug, ms)
+                v.col("item_txt", ui.Box { h: .Hug, w: .Fill, gap: 3.0 }, |mut v| {
+                    let badge = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(if item.kind is .Validation { pal.danger } else { pal.ink }) })
+                    // SSH rows use the compact "~/.ssh/config → IdentityFile …" form so they stay one line.
+                    v.text_box("title", compact_preview_line(item), .Fill, .Hug, badge)
+                    if !item.detail.is_empty() {
+                        let dst = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                        v.text_box("detail", item.detail, .Fill, .Hug, dst)
+                    }
+                })
+            })
+        }
+        v.spacer("list_end", .Fixed { pt: 0.0 }, .Fixed { pt: 8.0 })
+    })
+    modal_buttons(mut v, pal, anim, "Cancelar", "Aplicar perfil", .Primary, s.busy, .ConfirmApply)
+}
+
+priv fn draw_confirm_delete(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    modal_title(mut v, pal, "Eliminar perfil")
+    let q = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+    v.text_box("question", "¿Eliminar perfil '${s.delete_name}'?", .Fill, .Hug, q)
+    let b = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+    v.text_box("body", "Se quitará de la lista. No se modifica tu configuración de git.", .Fill, .Hug, b)
+    modal_buttons(mut v, pal, anim, "Cancelar", "Eliminar", .Danger, s.busy, .ConfirmDelete)
+}
+
+priv fn draw_confirm_undo(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    modal_title(mut v, pal, "Deshacer último cambio")
+    let name: str = match s.undo_name {
+        .Some(n) => n.clone(),
+        .None => "",
+    }
+    let q = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+    v.text_box("question", "¿Deshacer el último cambio?", .Fill, .Hug, q)
+    let b = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+    v.text_box("body", "Se restaurará la configuración previa a aplicar '${name}'.", .Fill, .Hug, b)
+    modal_buttons(mut v, pal, anim, "Cancelar", "Deshacer", .Primary, s.busy, .ConfirmUndo)
+}
+
+priv fn draw_confirm_reset(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    modal_title(mut v, pal, "Restaurar ajustes")
+    let q = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+    v.text_box("question", "¿Restaurar los ajustes por defecto?", .Fill, .Hug, q)
+    let b = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+    v.text_box("body", "Se restablecerán tema, movimiento, confirmación, importación automática y ajustes avanzados. Tus perfiles no se modifican.", .Fill, .Hug, b)
+    modal_buttons(mut v, pal, anim, "Cancelar", "Restaurar", .Danger, s.busy, .ConfirmResetSettings)
+}
+
+priv fn draw_report_modal(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    modal_title(mut v, pal, s.report.title)
+    let n = s.report.lines.len()
+    if n > 0 {
+        let list_h = report_list_height(s.report.lines)
+        v.scroll("report_list", ui.Box { h: .Fixed { pt: list_h }, w: .Fill }, |mut v| {
+            for i in 0..n {
+                let line = s.report.lines[i]
+                let sym = status_symbol(line.status)
+                let col = status_color(pal, line.status)
+                v.row_ix(i, ui.Box { h: .Hug, w: .Fill, gap: 10.0, align: .Start, pad: ui.Insets { bottom: 12.0 } }, |mut v| {
+                    let ms = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center), color: .Some(col) })
+                    v.text_box("sym", sym, .Fixed { pt: 16.0 }, .Hug, ms)
+                    v.col("line_txt", ui.Box { h: .Hug, w: .Fill, gap: 2.0 }, |mut v| {
+                        let ns = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(pal.ink) })
+                        v.text_box("name", line.name, .Fill, .Hug, ns)
+                        if !line.message.is_empty() {
+                            let ds = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                            v.text_box("msg", line.message, .Fill, .Hug, ds)
+                        }
+                    })
+                })
+            }
+            v.spacer("list_end", .Fixed { pt: 0.0 }, .Fixed { pt: 8.0 })
+        })
+    }
+    let fs = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(tone_color(pal, report_tone(s.report))) })
+    v.text_box("final_line", s.report.final_line, .Fill, .Hug, fs)
+    v.row("modal_buttons", ui.Box { h: .Hug, w: .Fill, align: .Center, justify: .End }, |mut v| {
+        draw_button(mut v, pal, "close_btn", "Cerrar", .Primary, false, .Hug, 36.0, 13.0, 18.0, anim, .CloseModal)
+    })
+}
+
+priv fn draw_modal_panel(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    let kind = s.modal
+    let width: f32 = match kind {
+        .ConfirmApply => 560.0
+        .ConfirmDelete => 460.0
+        .ConfirmUndo => 480.0
+        .ConfirmResetSettings => 500.0
+        .Report => 620.0
+        .None => 520.0
+    }
+    let shadow_a = if pal.dark { 0.50 } else { 0.18 }
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.hairline_strong)
+        radius: 16.0
+        pad: ui.Insets.all(22.0)
+        shadow_blur: 32.0
+        shadow_dy: 12.0
+        shadow_alpha: shadow_a
+    })
+    v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: 14.0 }, |mut v| {
+        v.describe_dialog()
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+        match kind {
+            .ConfirmApply => draw_confirm_apply(s, mut v, pal, anim)
+            .ConfirmDelete => draw_confirm_delete(s, mut v, pal, anim)
+            .ConfirmUndo => draw_confirm_undo(s, mut v, pal, anim)
+            .ConfirmResetSettings => draw_confirm_reset(s, mut v, pal, anim)
+            .Report => draw_report_modal(s, mut v, pal, anim)
+            .None => {}
+        }
+    })
+}
+
+priv fn draw_modal(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    if s.modal is .None {
+        return
+    }
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pal.scrim) })
+    v.stack("modal", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let bd = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: bd, w: .Fill, h: .Fill })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("modal_center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("modal_mid", ui.Box { h: .Hug, w: .Fill }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                draw_modal_panel(s, mut v, pal, anim)
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- command palette
+
+priv fn draw_palette_row(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool, i: u64) {
+    let _ = s
+    let entries = palette_entries(s.profiles, s.f_palette.value)
+    if i >= entries.len() {
+        return
+    }
+    let entry = entries[i].clone()
+    let key = "pal-${i}"
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(over(pal.surface, pal.ink, 0.05))
+        pressed_bg: .Some(over(pal.surface, pal.ink, 0.10))
+        radius: 10.0
+        focus_for: id
+        animate: anim
+    })
+    let is_profile = entry.action is .SelectProfile
+    let dot_col = if is_profile { profile_color(entry.color_seed) } else { pal.ink3 }
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: 44.0 }, w: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+        v.on_click(.PalettePick { action: entry.action, profile_id: entry.profile_id })
+        v.describe(ui.SELECTABLE, "")
+        v.describe_click_label("Ejecutar ${entry.title}")
+        let dot = v.style(ui.Style { bg: .Some(dot_col), corners: .Circle })
+        v.row("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot }, |mut v| {
+            v.decorative()
+        })
+        let ts = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(pal.ink) })
+        v.text_box("title", elide(entry.title, 40), .Fill, .Hug, ts)
+        if is_profile {
+            let hs = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(pal.ink3) })
+            v.text_box("hint", elide(entry.hint, 24), .Hug, .Hug, hs)
+        } else if !entry.hint.is_empty() {
+            kbd_chip(mut v, pal, "kbd", entry.hint)
+        }
+    })
+}
+
+priv fn draw_palette(s: AppState, mut v: ui.View<Msg>, pal: Palette, anim: bool) {
+    if !s.palette_open {
+        return
+    }
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(pal.scrim) })
+    v.stack("palette", ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        let bd = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: bd, w: .Fill, h: .Fill })
+        v.on_click(.ClosePalette)
+        v.decorative()
+        v.col("palette_center", ui.Box { h: .Fill, w: .Fill, align: .Center, gap: 0.0 }) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fixed { pt: 86.0 })
+            let shadow_a = if pal.dark { 0.55 } else { 0.20 }
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(pal.surface)
+                border_w: 1.0
+                border: .Some(pal.hairline_strong)
+                radius: 16.0
+                pad: ui.Insets.all(14.0)
+                shadow_blur: 36.0
+                shadow_dy: 16.0
+                shadow_alpha: shadow_a
+            })
+            v.col("panel", ui.Box { style: panel_st, w: .Fixed { pt: 540.0 }, h: .Hug, gap: 10.0 }, |mut v| {
+                v.describe_dialog()
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePalette)
+                draw_input(mut v, pal, anim, "palette_input", "Buscar comandos…", s.f_palette, .None, |move c| Msg.Edit { field: .Palette, change: move c })
+                let entries = palette_entries(s.profiles, s.f_palette.value)
+                if entries.len() == 0 {
+                    let cs = v.style(ui.Style { pad: ui.Insets.xy(10.0, 14.0) })
+                    v.row("pal_empty", ui.Box { h: .Hug, w: .Fill, style: cs }, |mut v| {
+                        let ts = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(pal.ink2) })
+                        v.text("txt", "Sin resultados para la búsqueda.", ts)
+                    })
+                } else {
+                    let list_h = palette_list_height(entries.len())
+                    v.scroll("palette_list", ui.Box { h: .Fixed { pt: list_h }, w: .Fill, gap: 2.0 }, |mut v| {
+                        for i in 0..entries.len() {
+                            draw_palette_row(s, mut v, pal, anim, i)
+                        }
+                        v.spacer("list_end", .Fixed { pt: 0.0 }, .Fixed { pt: 8.0 })
+                    })
+                }
+                let fs = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(pal.ink3), pad: ui.Insets { left: 4.0 } })
+                v.text("pal_footer", "Escribe para filtrar · Esc para cerrar", fs)
+            })
+        }
+    }
+}
+

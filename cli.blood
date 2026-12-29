@@ -1,0 +1,397 @@
+namespace gitprofileswitcher
+
+pub const APP_VERSION: str = "2.0.0"
+
+/// Result of resolving a CLI `<perfil>` argument.
+pub enum ResolveOutcome {
+    Found { index: u64 }
+    NotFound
+    Ambiguous { candidates: Vec<str> }
+}
+
+/// Exact name (case-insensitive), then exact id, then a unique id prefix.
+pub fn resolve_profile(profiles: [Profile], query: str) -> ResolveOutcome {
+    let q = query.trim()
+    if q.is_empty() {
+        return .NotFound
+    }
+    for i in 0..profiles.len() {
+        if std.text.eq_ignore_ascii_case(profiles[i].name, q) {
+            return .Found { index: i }
+        }
+    }
+    for i in 0..profiles.len() {
+        if profiles[i].id == q {
+            return .Found { index: i }
+        }
+    }
+    let candidates: Vec<str> = []
+    let found_index: u64 = 0
+    let count: u64 = 0
+    for i in 0..profiles.len() {
+        if profiles[i].id.starts_with(q) {
+            candidates.push("${profiles[i].name} (${profiles[i].id})")
+            found_index = i
+            count += 1
+        }
+    }
+    if count == 1 {
+        return .Found { index: found_index }
+    }
+    if count == 0 {
+        return .NotFound
+    }
+    .Ambiguous { candidates }
+}
+
+pub fn format_list_line(profile: Profile, active: bool) -> str {
+    let mark = if active { "*" } else { "-" }
+    "${mark} ${profile.name} | ${profile.user_email} | ${profile.id}"
+}
+
+pub fn status_tag(status: StepStatus) -> str {
+    match status {
+        .Ok => "ok"
+        .Warning => "warn"
+        .Error => "error"
+    }
+}
+
+pub fn format_step_line(step: StepResult) -> str {
+    "[${status_tag(step.status)}] ${step.name}: ${step.message}"
+}
+
+/// Lines for `status`: active profile plus whether git global user.email matches it.
+pub fn status_lines(profiles: [Profile], active_id: Option<str>, actual: Option<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let active_ix: Option<u64> = match active_id {
+        .Some(id) => find_profile_index(profiles, id),
+        .None => .None,
+    }
+    match active_ix {
+        .None => lines.push("Sin perfil activo"),
+        .Some(ix) => {
+            let p = profiles[ix]
+            lines.push("Perfil activo: ${p.name} (${p.user_email})")
+            let current: str = match actual {
+                .Some(v) => v.clone(),
+                .None => "",
+            }
+            if std.text.eq_ignore_ascii_case(current.trim(), p.user_email.trim()) {
+                lines.push("Sincronizado.")
+            } else {
+                let shown: str = if current.trim().is_empty() { "(vacio)" } else { current.trim() }
+                lines.push("Desincronizado: git global = ${shown}")
+            }
+        }
+    }
+    lines
+}
+
+pub fn usage_text() -> str {
+    let lines: Vec<str> = [
+        "git-profile-switcher ${APP_VERSION} (Blood)",
+        "",
+        "Uso:",
+        "  git-profile-switcher                 Abre la interfaz gráfica",
+        "  git-profile-switcher <comando>       Ejecuta el modo línea de comandos",
+        "",
+        "Comandos:",
+        "  list                      Lista los perfiles guardados",
+        "  status                    Muestra el perfil activo y si git está sincronizado",
+        "  preview <perfil>          Muestra los cambios que se aplicarían",
+        "  use <perfil>              Aplica un perfil (alias: apply)",
+        "  import                    Importa perfiles desde git, SSH y gh",
+        "  undo                      Deshace el último cambio aplicado",
+        "  export-backup             Exporta un respaldo de los perfiles",
+        "  import-backup             Importa un respaldo de perfiles",
+        "  version                   Muestra la versión",
+        "  help                      Muestra esta ayuda",
+        "",
+        "<perfil> puede ser el nombre (sin distinguir mayúsculas), el id o un prefijo único del id.",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn emit(text: str) -> bool needs { std.sys.Stdio } {
+    match try { std.sys.Stdio.write_out(text)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn emit_line(text: str) -> bool needs { std.sys.Stdio } {
+    emit("${text}\n")
+}
+
+priv fn cli_help() -> u8 needs { std.sys.Stdio } {
+    let _ = emit_line(usage_text())
+    0
+}
+
+priv fn cli_list() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let loaded = load_profiles(config_dir())
+    if loaded.error is .Some(e) {
+        let _ = emit_line("ERROR: ${e}")
+        return 1
+    }
+    for i in 0..loaded.data.profiles.len() {
+        let p = loaded.data.profiles[i]
+        let is_active: bool = match loaded.data.active_profile_id {
+            .Some(id) => id == p.id,
+            .None => false,
+        }
+        let _ = emit_line(format_list_line(p, is_active))
+    }
+    0
+}
+
+priv fn cli_status() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let loaded = load_profiles(config_dir())
+    if loaded.error is .Some(e) {
+        let _ = emit_line("ERROR: ${e}")
+        return 1
+    }
+    let actual = current_email()
+    let lines = status_lines(loaded.data.profiles, loaded.data.active_profile_id, actual)
+    for line in lines {
+        let _ = emit_line(line)
+    }
+    0
+}
+
+priv fn cli_preview(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len() < 2 {
+        let _ = emit_line("Uso: git-profile-switcher preview <perfil>")
+        return 2
+    }
+    let loaded = load_profiles(config_dir())
+    if loaded.error is .Some(e) {
+        let _ = emit_line("ERROR: ${e}")
+        return 1
+    }
+    let query = args[1]
+    match resolve_profile(loaded.data.profiles, query) {
+        .NotFound => {
+            let _ = emit_line("Perfil no encontrado: ${query}")
+            2
+        }
+        .Ambiguous { candidates } => {
+            let _ = emit_line("Perfil ambiguo: ${query}")
+            for c in candidates {
+                let _ = emit_line("  - ${c}")
+            }
+            2
+        }
+        .Found { index } => {
+            let gh_found = find_gh().is_some()
+            let items = preview(loaded.data.profiles[index], ssh_config_path(), gh_found)
+            for item in items {
+                let _ = emit_line(item.title)
+                if !item.detail.is_empty() {
+                    let _ = emit_line("    ${item.detail}")
+                }
+            }
+            0
+        }
+    }
+}
+
+priv fn cli_use(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if args.len() < 2 {
+        let _ = emit_line("Uso: git-profile-switcher use <perfil>")
+        return 2
+    }
+    let cfg = config_dir()
+    let loaded = load_profiles(cfg)
+    if loaded.error is .Some(e) {
+        let _ = emit_line("ERROR: ${e}")
+        return 1
+    }
+    let query = args[1]
+    match resolve_profile(loaded.data.profiles, query) {
+        .NotFound => {
+            let _ = emit_line("Perfil no encontrado: ${query}")
+            2
+        }
+        .Ambiguous { candidates } => {
+            let _ = emit_line("Perfil ambiguo: ${query}")
+            for c in candidates {
+                let _ = emit_line("  - ${c}")
+            }
+            2
+        }
+        .Found { index } => {
+            let profile = loaded.data.profiles[index].clone()
+            let profiles = loaded.data.profiles.clone()
+            let active_id = loaded.data.active_profile_id.clone()
+            let opts = ApplyOptions { ssh_config_path: ssh_config_path(), gh_path: find_gh() }
+            let report = apply_profile(cfg, profile, active_id, opts)
+            for i in 0..report.steps.len() {
+                let _ = emit_line(format_step_line(report.steps[i]))
+            }
+            if report.success {
+                match save_profiles(cfg, profiles, .Some(profile.id.clone())) {
+                    .Ok(_) => {
+                        let _ = emit_line("OK: Perfil '${profile.name}' aplicado")
+                        0
+                    }
+                    .Err(e) => {
+                        let _ = emit_line("ERROR: ${e}")
+                        1
+                    }
+                }
+            } else {
+                let _ = emit_line("ERROR: no se pudo aplicar el perfil")
+                1
+            }
+        }
+    }
+}
+
+priv fn cli_import() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let cfg = config_dir()
+    let loaded = load_profiles(cfg)
+    if loaded.error is .Some(e) {
+        let _ = emit_line("ERROR: ${e}")
+        return 1
+    }
+    let existing = loaded.data.profiles.clone()
+    let scan = scan_system()
+    let before = existing.len()
+    let merged = merge(existing, scan.profiles.clone())
+    let added = merged.len() - before
+    if added > 0 {
+        match save_profiles(cfg, merged, loaded.data.active_profile_id) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = emit_line("ERROR: ${e}")
+                return 1
+            }
+        }
+    }
+    let _ = emit_line("Importados: ${added}")
+    if added > 0 {
+        for i in before..merged.len() {
+            let _ = emit_line("  - ${merged[i].name} (${merged[i].user_email})")
+        }
+    } else {
+        let _ = emit_line("No se encontraron perfiles nuevos")
+    }
+    for note in scan.notes {
+        let _ = emit_line("Nota: ${note}")
+    }
+    0
+}
+
+priv fn cli_undo() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cfg = config_dir()
+    let maybe = load_undo(cfg)
+    if maybe.is_none() {
+        let _ = emit_line("No hay cambios para deshacer.")
+        return 2
+    }
+    let report = undo(cfg)
+    for i in 0..report.steps.len() {
+        let _ = emit_line(format_step_line(report.steps[i]))
+    }
+    if report.success {
+        let _ = emit_line("OK: Cambios deshechos")
+        0
+    } else {
+        let _ = emit_line("ERROR: no se pudo deshacer el cambio")
+        1
+    }
+}
+
+priv fn cli_export_backup() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cfg = config_dir()
+    let loaded = load_profiles(cfg)
+    if loaded.error is .Some(e) {
+        let _ = emit_line("ERROR: ${e}")
+        return 1
+    }
+    match export_backup(cfg, loaded.data.profiles, loaded.data.active_profile_id) {
+        .Ok(_) => {
+            let _ = emit_line("Respaldo exportado en ${backup_path(cfg)}")
+            0
+        }
+        .Err(e) => {
+            let _ = emit_line("ERROR: ${e}")
+            1
+        }
+    }
+}
+
+priv fn cli_import_backup() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let cfg = config_dir()
+    let loaded = load_profiles(cfg)
+    if loaded.error is .Some(e) {
+        let _ = emit_line("ERROR: ${e}")
+        return 1
+    }
+    let rb = read_backup(cfg)
+    if rb.error is .Some(e) {
+        let _ = emit_line("ERROR: ${e}")
+        return 1
+    }
+    let existing = loaded.data.profiles.clone()
+    let merged = merge_profiles(existing, rb.data.profiles.clone())
+    let added = merged.len() - existing.len()
+    if added > 0 {
+        match save_profiles(cfg, merged, loaded.data.active_profile_id) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = emit_line("ERROR: ${e}")
+                return 1
+            }
+        }
+    }
+    let _ = emit_line("Importados: ${added}")
+    if added == 0 {
+        let _ = emit_line("Sin perfiles nuevos")
+    }
+    0
+}
+
+/// CLI entry: `args` are the arguments after the program name (first is the command).
+pub fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if args.len() == 0 {
+        return cli_help()
+    }
+    let cmd = args[0]
+    if std.text.eq_ignore_ascii_case(cmd, "version") || cmd == "--version" || cmd == "-v" {
+        let _ = emit_line("git-profile-switcher ${APP_VERSION} (Blood)")
+        return 0
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "help") || cmd == "--help" || cmd == "-h" {
+        return cli_help()
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "list") {
+        return cli_list()
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "status") {
+        return cli_status()
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "preview") {
+        return cli_preview(args)
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "use") || std.text.eq_ignore_ascii_case(cmd, "apply") {
+        return cli_use(args)
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "import") {
+        return cli_import()
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "undo") {
+        return cli_undo()
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "export-backup") {
+        return cli_export_backup()
+    }
+    if std.text.eq_ignore_ascii_case(cmd, "import-backup") {
+        return cli_import_backup()
+    }
+    let _ = emit_line("Comando desconocido: ${cmd}")
+    let _ = emit_line(usage_text())
+    2
+}
