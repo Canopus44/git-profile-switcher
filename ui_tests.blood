@@ -139,6 +139,36 @@ test "list heights fit ten steps without scrolling and cap at 560" {
     assert palette_list_height(20) == 380.0
 }
 
+test "list heights grow with wrapped message and detail lines" {
+    let long_msg = std.text.repeat("x", 150)
+    assert report_list_height([ReportLine { status: .Error, name: "Exportar", message: long_msg.clone() }]) == 96.0
+    assert report_list_height([ReportLine { status: .Ok, name: "a", message: std.text.repeat("y", 74) }]) == 56.0
+    assert report_list_height([ReportLine { status: .Ok, name: "a", message: std.text.repeat("y", 75) }]) == 76.0
+    assert report_list_height([ReportLine { status: .Ok, name: "a", message: std.text.repeat("y", 148) }]) == 76.0
+    assert report_list_height([ReportLine { status: .Ok, name: "a", message: std.text.repeat("y", 149) }]) == 96.0
+    assert report_list_height([ReportLine { status: .Ok, name: "a", message: "" }]) == 56.0
+
+    let long_detail = std.text.repeat("z", 150)
+    assert preview_list_height([PreviewItem { title: "t", detail: long_detail, kind: .Git }]) == 96.0
+    assert preview_list_height([PreviewItem { title: "t", detail: std.text.repeat("z", 66), kind: .Git }]) == 56.0
+    assert preview_list_height([PreviewItem { title: "t", detail: std.text.repeat("z", 67), kind: .Git }]) == 76.0
+    assert preview_list_height([PreviewItem { title: "t", detail: std.text.repeat("z", 132), kind: .Git }]) == 76.0
+    assert preview_list_height([PreviewItem { title: "t", detail: std.text.repeat("z", 133), kind: .Git }]) == 96.0
+
+    let many: Vec<ReportLine> = []
+    for i in 0..10 {
+        many.push(ReportLine { status: .Ok, name: "p${i}", message: long_msg.clone() })
+    }
+    assert report_list_height(many) == 560.0
+    let mixed: Vec<ReportLine> = []
+    for i in 0..8 {
+        mixed.push(ReportLine { status: .Ok, name: "p${i}", message: "ok" })
+    }
+    mixed.push(ReportLine { status: .Ok, name: "Exportar", message: std.text.repeat("x", 150) })
+    // 8 single-line rows (48 each) + 1 three-line row (28 + 60) + 8 trailing = 480
+    assert report_list_height(mixed) == 480.0
+}
+
 test "find_profile_index finds by id" {
     let ps: Vec<Profile> = [
         Profile { id: "p-1", name: "A" },

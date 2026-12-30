@@ -598,7 +598,7 @@ priv fn export_backup_action(mut s: AppState) needs { std.sys.Fs, std.sys.Env } 
     let ok = true
     match export_backup(cfg, s.profiles, s.active_id) {
         .Ok(_) => {
-            lines.push(ReportLine { status: .Ok, name: "Exportar", message: "Respaldo exportado en ${backup_path(cfg)}" })
+            lines.push(ReportLine { status: .Ok, name: "Exportar", message: "Respaldo exportado: ${BACKUP_FILE}" })
         }
         .Err(e) => {
             ok = false

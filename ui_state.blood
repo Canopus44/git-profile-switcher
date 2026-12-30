@@ -385,28 +385,38 @@ pub fn elide(s: str, max_bytes: u64) -> str {
     "${s[..keep].clone()}…"
 }
 
-/// Scroll-list height for report rows: 28pt base row, +20pt with a message, +8pt trailing,
-/// clamped to 56..560. Ten report steps with messages compute 488pt (no scrolling, modal still
-/// inside the 760pt window); longer reports scroll.
+/// Approximate 12pt mono/sans wrapped lines for `len_bytes` at `chars_per_line` bytes per line
+/// (at least 1 line for non-empty text).
+priv fn wrapped_line_count(len_bytes: u64, chars_per_line: u64) -> u64 {
+    if len_bytes == 0 {
+        return 1
+    }
+    let n = (len_bytes + chars_per_line - 1) / chars_per_line
+    if n < 1 { 1 } else { n }
+}
+
+/// Scroll-list height for report rows: 28pt base row + 20pt per wrapped message line
+/// (~74 bytes per line at 12pt in the 620pt modal), +8pt trailing, clamped to 56..560.
+/// Ten single-line report steps compute 488pt; wrapped messages grow the list accordingly.
 pub fn report_list_height(lines: [ReportLine]) -> f32 {
     let total: f32 = 8.0
     for line in lines {
         total += 28.0
         if !line.message.is_empty() {
-            total += 20.0
+            total += wrapped_line_count(line.message.len(), 74).to_f32() * 20.0
         }
     }
     if total > 560.0 { 560.0 } else if total < 56.0 { 56.0 } else { total }
 }
 
-/// Scroll-list height for preview rows: 28pt base row, +20pt with a detail, +8pt trailing,
-/// clamped to 56..560. Ten preview items with details compute 488pt (no scrolling).
+/// Scroll-list height for preview rows: 28pt base row + 20pt per wrapped detail line
+/// (~66 bytes per line at 12pt in the 560pt modal), +8pt trailing, clamped to 56..560.
 pub fn preview_list_height(items: [PreviewItem]) -> f32 {
     let total: f32 = 8.0
     for item in items {
         total += 28.0
         if !item.detail.is_empty() {
-            total += 20.0
+            total += wrapped_line_count(item.detail.len(), 66).to_f32() * 20.0
         }
     }
     if total > 560.0 { 560.0 } else if total < 56.0 { 56.0 } else { total }
